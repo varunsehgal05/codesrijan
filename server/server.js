@@ -7,6 +7,7 @@ import { fileURLToPath } from 'url';
 import bcrypt from 'bcryptjs';
 import dns from 'dns';
 import crypto from 'crypto';
+import net from 'net';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -265,10 +266,30 @@ function validateConversationAttachments(value) {
  * Immutable server-side audit logging helper for administrative actions (Feature 7).
  * Extracts caller identity strictly from validated session, records timestamp, IP, and target.
  */
+export function resolveClientIp(req) {
+    const cfHeader = req?.headers?.['cf-connecting-ip'];
+    const cfCandidate = Array.isArray(cfHeader) ? cfHeader[0] : cfHeader;
+    if (typeof cfCandidate === 'string') {
+        const trimmed = cfCandidate.trim();
+        if (net.isIP(trimmed) !== 0) {
+            return trimmed;
+        }
+    }
+    const expressIp = typeof req?.ip === 'string' ? req.ip.trim() : '';
+    if (expressIp && net.isIP(expressIp) !== 0) {
+        return expressIp;
+    }
+    const socketIp = typeof req?.socket?.remoteAddress === 'string' ? req.socket.remoteAddress.trim() : '';
+    if (socketIp && net.isIP(socketIp) !== 0) {
+        return socketIp;
+    }
+    return '127.0.0.1';
+}
+
 export async function logAdminActivity(req, { action, entityType, entityId, description }) {
     try {
         if (!req?.user) return null;
-        const ipAddress = req.ip || req.socket?.remoteAddress || '127.0.0.1';
+        const ipAddress = resolveClientIp(req);
         const userAgent = req.headers?.['user-agent'] || 'unknown';
         const log = await ActivityLog.create({
             id: `log-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
@@ -302,8 +323,8 @@ const connectMongo = async () => {
 
 connectMongo().then(async () => {
     console.log('MongoDB Connected to keyspace', mongoose.connection.name);
-    // Seed only when explicitly enabled via ALLOW_STARTUP_SEED=true and explicit SEED_*_PASSWORD env vars.
-    if (process.env.ALLOW_STARTUP_SEED === 'true') {
+    // Seed only in non-production environments when explicitly enabled via ALLOW_STARTUP_SEED=true.
+    if (process.env.NODE_ENV !== 'production' && process.env.ALLOW_STARTUP_SEED === 'true') {
         for (const account of [
             { email: 'admin@codesrijan.com', id: 'root-admin-01', name: 'CodeSrijan Administrator', role: 'admin', password: process.env.SEED_ADMIN_PASSWORD },
             { email: 'student@codesrijan.com', id: 'test-student-01', name: 'Vanguard Hacker', role: 'student', password: process.env.SEED_STUDENT_PASSWORD },
@@ -410,12 +431,14 @@ app.get('/api/settings/public', (req, res) => {
     });
 });
 
-// Standard express-rate-limit middleware using Express trust-proxy-verified req.ip
+// Standard express-rate-limit middleware using validated CF-Connecting-IP / req.ip
 const authRateLimiter = rateLimit({
     windowMs: 60 * 1000,
     limit: 30,
     standardHeaders: true,
     legacyHeaders: false,
+    keyGenerator: (req) => resolveClientIp(req),
+    validate: { xForwardedForHeader: false, keyGeneratorIpFallback: false },
     message: {
         success: false,
         message: 'Too many authentication requests. Please wait a moment and try again.'
@@ -426,6 +449,8 @@ const hostRequestRateLimiter = rateLimit({
     limit: 10,
     standardHeaders: true,
     legacyHeaders: false,
+    keyGenerator: (req) => resolveClientIp(req),
+    validate: { xForwardedForHeader: false, keyGeneratorIpFallback: false },
     message: {
         success: false,
         message: 'Too many host-event requests. Please wait a moment and try again.'
