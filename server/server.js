@@ -412,7 +412,33 @@ app.get('/api/settings/public', (req, res) => {
     });
 });
 
-// Public Unauthenticated Health Probes for Render & Vercel
+// Lightweight in-memory rate limiter for auth, host-request, and invite endpoints
+const rateLimitBuckets = new Map();
+const createRateLimiter = (windowMs, maxRequests, label) => (req, res, next) => {
+    const ip = (req.headers['x-forwarded-for']?.toString().split(',')[0] || req.ip || 'unknown').trim();
+    const key = `${label}:${ip}`;
+    const now = Date.now();
+    const bucket = rateLimitBuckets.get(key);
+    if (!bucket || now > bucket.resetAt) {
+        rateLimitBuckets.set(key, { count: 1, resetAt: now + windowMs });
+        return next();
+    }
+    bucket.count += 1;
+    if (bucket.count > maxRequests) {
+        return res.status(429).json({
+            success: false,
+            message: 'Too many requests. Please wait a moment and try again.'
+        });
+    }
+    return next();
+};
+
+const authRateLimiter = createRateLimiter(60 * 1000, 30, 'auth');
+const hostRequestRateLimiter = createRateLimiter(60 * 1000, 10, 'host-request');
+app.use('/api/auth', authRateLimiter);
+app.use('/api/hackathons/host-request', hostRequestRateLimiter);
+
+// Public Unauthenticated Health, Readiness & Version Probes for Render & Vercel
 app.get(['/health', '/api/health'], (req, res) => {
     const isDbConnected = mongoose.connection.readyState === 1;
     const uptimeSec = Math.floor(process.uptime());
@@ -428,6 +454,27 @@ app.get(['/health', '/api/health'], (req, res) => {
             name: mongoose.connection.name || 'codesrijan'
         },
         version: '1.0.0'
+    });
+});
+
+app.get('/api/ready', (req, res) => {
+    const isDbConnected = mongoose.connection.readyState === 1;
+    res.status(isDbConnected ? 200 : 503).json({
+        ready: isDbConnected,
+        database: isDbConnected ? 'connected' : 'disconnected',
+        timestamp: new Date().toISOString()
+    });
+});
+
+const SERVER_BOOT_TIME = new Date().toISOString();
+app.get('/api/version', (req, res) => {
+    const isDbConnected = mongoose.connection.readyState === 1;
+    res.json({
+        service: 'codesrijan-api',
+        environment: process.env.NODE_ENV || 'production',
+        commit: process.env.RENDER_GIT_COMMIT || process.env.GIT_COMMIT || 'unknown',
+        buildTime: SERVER_BOOT_TIME,
+        database: isDbConnected ? 'connected' : 'disconnected'
     });
 });
 

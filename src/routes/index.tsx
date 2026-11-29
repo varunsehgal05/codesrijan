@@ -293,7 +293,7 @@ function Page14() {
                       : featuredEvent?.registrationWindowState === 'not_started' ? 'Registration Opens In' : 'Next Event In'}
                   </p>
                   <h3 className="font-headline-lg text-headline-lg text-deep-navy">
-                    {loading ? "SEARCHING..." : timeLeft}
+                    {loading ? "Loading schedule..." : timeLeft}
                   </h3>
                 </div>
                 <span className="material-symbols-outlined text-4xl text-electric-blue">timer</span>
