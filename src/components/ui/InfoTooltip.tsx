@@ -7,21 +7,26 @@ interface InfoTooltipProps {
 }
 
 export function InfoTooltip({ text, title, align = "left" }: InfoTooltipProps) {
-    const [open, setOpen] = useState(false);
+    const [hovered, setHovered] = useState(false);
+    const [pinned, setPinned] = useState(false);
+    const open = hovered || pinned;
 
     return (
         <span
             className="relative inline-flex items-center"
-            onMouseEnter={() => setOpen(true)}
-            onMouseLeave={() => setOpen(false)}
+            onMouseEnter={() => setHovered(true)}
+            onMouseLeave={() => setHovered(false)}
         >
             <button
                 type="button"
                 aria-label={title ? `Info: ${title}` : "More information"}
                 aria-expanded={open}
-                onClick={() => setOpen((prev) => !prev)}
-                onFocus={() => setOpen(true)}
-                onBlur={() => setOpen(false)}
+                onClick={() => setPinned((prev) => !prev)}
+                onFocus={() => setHovered(true)}
+                onBlur={() => {
+                    setHovered(false);
+                    setPinned(false);
+                }}
                 className="w-5 h-5 rounded-full border-2 border-stark-black bg-pure-white text-stark-black hover:bg-electric-blue hover:text-pure-white focus:bg-electric-blue focus:text-pure-white inline-flex items-center justify-center text-[11px] font-black leading-none cursor-help transition-colors shrink-0"
             >
                 i
