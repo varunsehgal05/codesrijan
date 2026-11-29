@@ -739,7 +739,7 @@ export const sendHostEventNotificationEmail = async (hackathon, submittedBy = {}
         || process.env.EMAIL_USER?.trim()
         || 'codesrijan@gmail.com'
     );
-    if (!/^[^s@]+@[^s@]+.[^s@]+$/.test(to)) {
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) {
         return { success: false, error: 'Invalid CodeSrijan notification email' };
     }
 
@@ -811,7 +811,7 @@ export const sendHostEventNotificationEmail = async (hackathon, submittedBy = {}
         const info = await transporter.sendMail({
             from: getSenderIdentity(),
             to,
-            replyTo: /^[^s@]+@[^s@]+.[^s@]+$/.test(eventPayload.coordinatorEmail) ? eventPayload.coordinatorEmail : undefined,
+            replyTo: /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(eventPayload.coordinatorEmail) ? eventPayload.coordinatorEmail : undefined,
             subject: `CodeSrijan [HOST EVENT REQUEST]: ${eventPayload.name}`,
             html: htmlContent
         });

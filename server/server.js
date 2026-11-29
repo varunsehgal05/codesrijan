@@ -1234,8 +1234,20 @@ app.post('/api/hackathons/host-request', async (req, res) => {
     try {
         const viewer = await resolveOptionalUser(req);
         const coordinatorEmail = String(req.body?.coordinatorEmail || viewer?.email || '').trim();
-        if (!req.body?.name || !req.body?.registrationStart || !req.body?.registrationEnd || !/^[^s@]+@[^s@]+.[^s@]+$/.test(coordinatorEmail)) {
+        if (!req.body?.name || !req.body?.registrationStart || !req.body?.registrationEnd || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(coordinatorEmail)) {
             return res.status(400).json({ message: "Missing required event name, dates, or valid coordinator email." });
+        }
+
+        const teamSizeMin = Number(req.body?.teamSizeMin ?? 1);
+        const teamSizeMax = Number(req.body?.teamSizeMax ?? 4);
+        if (!Number.isFinite(teamSizeMin) || !Number.isFinite(teamSizeMax) || teamSizeMin < 1 || teamSizeMax < teamSizeMin) {
+            return res.status(400).json({ message: "Squad min operatives must be at least 1 and cannot exceed max operatives." });
+        }
+
+        if (req.body?.entryType === 'paid') {
+            if (!Number(req.body?.fee) || Number(req.body.fee) <= 0 || !String(req.body?.upiId || '').trim() || !String(req.body?.qrImageUrl || '').trim()) {
+                return res.status(400).json({ message: "Paid hackathons require a positive fee, merchant UPI ID, and uploaded UPI QR code." });
+            }
         }
 
         const hackathonId = `hack-${Date.now()}`;
@@ -1302,12 +1314,15 @@ app.post('/api/hackathons/host-request', async (req, res) => {
             }).catch(() => {});
         }
 
-        const emailResult = await sendHostEventNotificationEmail(hackathon, viewer || {
+        // Dispatch notification email asynchronously so SMTP latency never blocks or times out the HTTP response.
+        sendHostEventNotificationEmail(hackathon, viewer || {
             name: hackathonData.coordinatorName,
             email: coordinatorEmail
-        }).catch((err) => ({ success: false, error: err?.message || 'Email dispatch failed' }));
+        }).catch((err) => {
+            console.error("Host request email dispatch failed:", err?.message || err);
+        });
 
-        res.status(201).json({ ...hackathon.toObject(), emailNotified: Boolean(emailResult?.success) });
+        res.status(201).json({ ...hackathon.toObject(), emailQueued: true });
     } catch (e) {
         res.status(500).json({ message: "Failed to submit host request: " + e.message });
     }

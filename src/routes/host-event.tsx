@@ -17,10 +17,15 @@ interface ProblemDraft {
     requirements: string;
 }
 
+function toSlug(value: string): string {
+    return value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+}
+
 export function HostEventPage() {
     const navigate = useNavigate();
     const { currentUser } = useAppStore();
     const [submitting, setSubmitting] = useState(false);
+    const [submitError, setSubmitError] = useState<string | null>(null);
     const [successData, setSuccessData] = useState<any | null>(null);
 
     // Institution & Coordinator info
@@ -150,13 +155,56 @@ export function HostEventPage() {
 
     const handleNameChange = (val: string) => {
         setName(val);
-        if (!slug || slug === name.toLowerCase().replace(/[^a-z0-9]+/g, '-')) {
-            setSlug(val.toLowerCase().replace(/[^a-z0-9]+/g, '-'));
+        if (!slug || slug === toSlug(name)) {
+            setSlug(toSlug(val));
         }
+    };
+
+    const failValidation = (message: string) => {
+        setSubmitError(message);
+        toast.error(message);
+        return false;
+    };
+
+    const validateForm = (): boolean => {
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(coordinatorEmail.trim())) {
+            return failValidation("Please enter a valid coordinator email address.");
+        }
+        const phoneDigits = coordinatorPhone.replace(/\D/g, '');
+        if (phoneDigits.length < 10) {
+            return failValidation("Please enter a valid phone / WhatsApp number (at least 10 digits).");
+        }
+        if (teamSizeMin < 1 || teamSizeMax < teamSizeMin) {
+            return failValidation("Squad min operatives must be at least 1 and cannot exceed squad max operatives.");
+        }
+        if (registrationStart && registrationEnd && new Date(registrationEnd) <= new Date(registrationStart)) {
+            return failValidation("Registration closing time must be after registration opening time.");
+        }
+        if (startDate && endDate && new Date(endDate) <= new Date(startDate)) {
+            return failValidation("Grand finale & submissions time must be after hackathon kickoff.");
+        }
+        if (entryType === 'paid') {
+            if (!fee || fee <= 0) {
+                return failValidation("Paid hackathons require an entry fee greater than ₹0.");
+            }
+            if (!upiId.trim() || !payeeName.trim()) {
+                return failValidation("Paid hackathons require both a merchant UPI ID and payee name.");
+            }
+            if (!qrImageUrl.trim()) {
+                return failValidation("Please upload your official UPI QR code image for paid entry.");
+            }
+        }
+        return true;
     };
 
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
+        setSubmitError(null);
+
+        if (!validateForm()) {
+            return;
+        }
+
         setSubmitting(true);
 
         const API_URL = (import.meta.env.VITE_API_URL ? (import.meta.env.VITE_API_URL.endsWith('/api') ? import.meta.env.VITE_API_URL : import.meta.env.VITE_API_URL + '/api') : 'https://codesrijan-api-6tfr.onrender.com/api');
@@ -172,47 +220,51 @@ export function HostEventPage() {
         }));
 
         const payload = {
-            name,
-            slug: slug || name.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
-            theme,
-            description,
+            name: name.trim(),
+            slug: toSlug(slug || name),
+            theme: theme.trim(),
+            description: description.trim(),
             mode,
-            venue: mode === 'online' ? 'Online Arena' : venue,
+            venue: mode === 'online' ? 'Online Arena' : venue.trim(),
             teamSizeMin,
             teamSizeMax,
             registrationStart: registrationStart ? localDateTimeToIso(registrationStart) : new Date().toISOString(),
             registrationEnd: registrationEnd ? localDateTimeToIso(registrationEnd) : new Date(Date.now() + 86400000 * 14).toISOString(),
-            startDate: startDate || new Date(Date.now() + 86400000 * 15).toISOString(),
-            endDate: endDate || new Date(Date.now() + 86400000 * 17).toISOString(),
-            submissionDeadline: submissionDeadline || new Date(Date.now() + 86400000 * 17).toISOString(),
-            resultDate: resultDate || new Date(Date.now() + 86400000 * 18).toISOString(),
+            startDate: startDate ? localDateTimeToIso(startDate) : new Date(Date.now() + 86400000 * 15).toISOString(),
+            endDate: endDate ? localDateTimeToIso(endDate) : new Date(Date.now() + 86400000 * 17).toISOString(),
+            submissionDeadline: submissionDeadline ? localDateTimeToIso(submissionDeadline) : (endDate ? localDateTimeToIso(endDate) : new Date(Date.now() + 86400000 * 17).toISOString()),
+            resultDate: resultDate ? localDateTimeToIso(resultDate) : new Date(Date.now() + 86400000 * 18).toISOString(),
             amenities,
             entryType,
             fee: entryType === 'paid' ? fee : 0,
             feeBasis,
             currency: 'INR',
-            upiId: entryType === 'paid' ? upiId : undefined,
-            payeeName: entryType === 'paid' ? payeeName : undefined,
+            upiId: entryType === 'paid' ? upiId.trim() : undefined,
+            payeeName: entryType === 'paid' ? payeeName.trim() : undefined,
             qrImageUrl: entryType === 'paid' ? qrImageUrl : undefined,
-            paymentInstructions: entryType === 'paid' ? paymentInstructions : undefined,
+            paymentInstructions: entryType === 'paid' ? paymentInstructions.trim() : undefined,
             problemRevealMode,
             problemStatements: formattedProblems,
-            institutionName,
-            coordinatorName,
-            coordinatorEmail,
-            coordinatorPhone
+            institutionName: institutionName.trim(),
+            coordinatorName: coordinatorName.trim(),
+            coordinatorEmail: coordinatorEmail.trim(),
+            coordinatorPhone: coordinatorPhone.trim()
         };
 
         try {
             const endpoint = token ? `${API_URL}/hackathons` : `${API_URL}/hackathons/host-request`;
             const res = await axios.post(endpoint, payload, {
+                timeout: 30000,
                 headers: token ? { Authorization: `Bearer ${token}` } : {}
             });
             toast.success("Hackathon Arena deployed successfully!");
             setSuccessData(res.data);
         } catch (err: any) {
             console.error("Hosting failed", err);
-            const msg = err.response?.data?.message || err.message || "Failed to host hackathon.";
+            const msg = err.code === 'ECONNABORTED'
+                ? "Server request timed out. Please try again in a moment."
+                : (err.response?.data?.message || err.message || "Failed to host hackathon.");
+            setSubmitError(msg);
             toast.error(msg);
         } finally {
             setSubmitting(false);
@@ -332,8 +384,10 @@ export function HostEventPage() {
 
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                             <div className="space-y-2">
-                                <label className="text-xs font-black uppercase text-stark-black">Institution / University / Organization Name *</label>
+                                <label htmlFor="institutionName" className="text-xs font-black uppercase text-stark-black">Institution / University / Organization Name *</label>
                                 <input
+                                    id="institutionName"
+                                    name="institutionName"
                                     required
                                     type="text"
                                     value={institutionName}
@@ -343,8 +397,10 @@ export function HostEventPage() {
                                 />
                             </div>
                             <div className="space-y-2">
-                                <label className="text-xs font-black uppercase text-stark-black">Lead Coordinator Name *</label>
+                                <label htmlFor="coordinatorName" className="text-xs font-black uppercase text-stark-black">Lead Coordinator Name *</label>
                                 <input
+                                    id="coordinatorName"
+                                    name="coordinatorName"
                                     required
                                     type="text"
                                     value={coordinatorName}
@@ -354,8 +410,10 @@ export function HostEventPage() {
                                 />
                             </div>
                             <div className="space-y-2">
-                                <label className="text-xs font-black uppercase text-stark-black">Official Coordinator Email *</label>
+                                <label htmlFor="coordinatorEmail" className="text-xs font-black uppercase text-stark-black">Official Coordinator Email *</label>
                                 <input
+                                    id="coordinatorEmail"
+                                    name="coordinatorEmail"
                                     required
                                     type="email"
                                     value={coordinatorEmail}
@@ -365,8 +423,10 @@ export function HostEventPage() {
                                 />
                             </div>
                             <div className="space-y-2">
-                                <label className="text-xs font-black uppercase text-stark-black">Contact Mobile / WhatsApp Phone *</label>
+                                <label htmlFor="coordinatorPhone" className="text-xs font-black uppercase text-stark-black">Contact Mobile / WhatsApp Phone *</label>
                                 <input
+                                    id="coordinatorPhone"
+                                    name="coordinatorPhone"
                                     required
                                     type="tel"
                                     value={coordinatorPhone}
@@ -389,8 +449,10 @@ export function HostEventPage() {
 
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                             <div className="space-y-2">
-                                <label className="text-xs font-black uppercase text-stark-black">Hackathon Arena Title *</label>
+                                <label htmlFor="hackathonName" className="text-xs font-black uppercase text-stark-black">Hackathon Arena Title *</label>
                                 <input
+                                    id="hackathonName"
+                                    name="name"
                                     required
                                     type="text"
                                     value={name}
@@ -400,8 +462,10 @@ export function HostEventPage() {
                                 />
                             </div>
                             <div className="space-y-2">
-                                <label className="text-xs font-black uppercase text-stark-black">System Slug (URL Key) *</label>
+                                <label htmlFor="hackathonSlug" className="text-xs font-black uppercase text-stark-black">System Slug (URL Key) *</label>
                                 <input
+                                    id="hackathonSlug"
+                                    name="slug"
                                     required
                                     type="text"
                                     value={slug}
@@ -413,8 +477,10 @@ export function HostEventPage() {
                         </div>
 
                         <div className="space-y-2">
-                            <label className="text-xs font-black uppercase text-stark-black">Theme / Focus Vector *</label>
+                            <label htmlFor="hackathonTheme" className="text-xs font-black uppercase text-stark-black">Theme / Focus Vector *</label>
                             <input
+                                id="hackathonTheme"
+                                name="theme"
                                 required
                                 type="text"
                                 value={theme}
@@ -425,8 +491,10 @@ export function HostEventPage() {
                         </div>
 
                         <div className="space-y-2">
-                            <label className="text-xs font-black uppercase text-stark-black">Comprehensive Overview / Rules *</label>
+                            <label htmlFor="hackathonDescription" className="text-xs font-black uppercase text-stark-black">Comprehensive Overview / Rules *</label>
                             <textarea
+                                id="hackathonDescription"
+                                name="description"
                                 required
                                 rows={3}
                                 value={description}
@@ -468,8 +536,10 @@ export function HostEventPage() {
                         {/* Physical Venue Input (if Offline or Hybrid) */}
                         {mode !== 'online' && (
                             <div className="space-y-2 pt-2">
-                                <label className="text-xs font-black uppercase text-stark-black">Campus Physical Venue Address &amp; Hall *</label>
+                                <label htmlFor="hackathonVenue" className="text-xs font-black uppercase text-stark-black">Campus Physical Venue Address &amp; Hall *</label>
                                 <input
+                                    id="hackathonVenue"
+                                    name="venue"
                                     required
                                     type="text"
                                     value={venue}
@@ -483,8 +553,10 @@ export function HostEventPage() {
                         {/* Squad Size Caps */}
                         <div className="grid grid-cols-2 gap-6 pt-2">
                             <div className="space-y-2">
-                                <label className="text-xs font-black uppercase text-stark-black">Squad Min Operatives</label>
+                                <label htmlFor="teamSizeMin" className="text-xs font-black uppercase text-stark-black">Squad Min Operatives</label>
                                 <input
+                                    id="teamSizeMin"
+                                    name="teamSizeMin"
                                     type="number"
                                     min={1}
                                     max={6}
@@ -494,8 +566,10 @@ export function HostEventPage() {
                                 />
                             </div>
                             <div className="space-y-2">
-                                <label className="text-xs font-black uppercase text-stark-black">Squad Max Operatives</label>
+                                <label htmlFor="teamSizeMax" className="text-xs font-black uppercase text-stark-black">Squad Max Operatives</label>
                                 <input
+                                    id="teamSizeMax"
+                                    name="teamSizeMax"
                                     type="number"
                                     min={1}
                                     max={6}
@@ -518,8 +592,10 @@ export function HostEventPage() {
 
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                             <div className="space-y-2">
-                                <label className="text-xs font-black uppercase text-stark-black">Registration Opening *</label>
+                                <label htmlFor="registrationStart" className="text-xs font-black uppercase text-stark-black">Registration Opening *</label>
                                 <input
+                                    id="registrationStart"
+                                    name="registrationStart"
                                     required
                                     type="datetime-local"
                                     value={registrationStart}
@@ -528,8 +604,10 @@ export function HostEventPage() {
                                 />
                             </div>
                             <div className="space-y-2">
-                                <label className="text-xs font-black uppercase text-stark-black">Registration Closing *</label>
+                                <label htmlFor="registrationEnd" className="text-xs font-black uppercase text-stark-black">Registration Closing *</label>
                                 <input
+                                    id="registrationEnd"
+                                    name="registrationEnd"
                                     required
                                     type="datetime-local"
                                     value={registrationEnd}
@@ -539,8 +617,10 @@ export function HostEventPage() {
                             </div>
                             <p className="text-[11px] font-mono text-zinc-600 md:col-span-2">Registration times use your device's timezone and are saved as exact instants.</p>
                             <div className="space-y-2">
-                                <label className="text-xs font-black uppercase text-stark-black">Hackathon Kickoff *</label>
+                                <label htmlFor="startDate" className="text-xs font-black uppercase text-stark-black">Hackathon Kickoff *</label>
                                 <input
+                                    id="startDate"
+                                    name="startDate"
                                     required
                                     type="datetime-local"
                                     value={startDate}
@@ -549,8 +629,10 @@ export function HostEventPage() {
                                 />
                             </div>
                             <div className="space-y-2">
-                                <label className="text-xs font-black uppercase text-stark-black">Grand Finale &amp; Submissions *</label>
+                                <label htmlFor="endDate" className="text-xs font-black uppercase text-stark-black">Grand Finale &amp; Submissions *</label>
                                 <input
+                                    id="endDate"
+                                    name="endDate"
                                     required
                                     type="datetime-local"
                                     value={endDate}
@@ -693,8 +775,10 @@ export function HostEventPage() {
                             <div className="space-y-6 pt-4 border-t-2 border-dashed border-zinc-300">
                                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-6">
                                     <div className="space-y-2">
-                                        <label className="text-xs font-black uppercase text-stark-black">Authoritative Fee Amount (INR ₹) *</label>
+                                        <label htmlFor="hackathonFee" className="text-xs font-black uppercase text-stark-black">Authoritative Fee Amount (INR ₹) *</label>
                                         <input
+                                            id="hackathonFee"
+                                            name="fee"
                                             required
                                             type="number"
                                             min={1}
@@ -705,8 +789,10 @@ export function HostEventPage() {
                                         />
                                     </div>
                                     <div className="space-y-2">
-                                        <label className="text-xs font-black uppercase text-stark-black">Fee Calculation Basis *</label>
+                                        <label htmlFor="feeBasis" className="text-xs font-black uppercase text-stark-black">Fee Calculation Basis *</label>
                                         <select
+                                            id="feeBasis"
+                                            name="feeBasis"
                                             value={feeBasis}
                                             onChange={(e) => setFeeBasis(e.target.value as any)}
                                             className="w-full bg-surface-container border-2 border-stark-black p-3 text-xs font-bold"
@@ -716,8 +802,10 @@ export function HostEventPage() {
                                         </select>
                                     </div>
                                     <div className="space-y-2">
-                                        <label className="text-xs font-black uppercase text-stark-black">Official Merchant UPI ID *</label>
+                                        <label htmlFor="upiId" className="text-xs font-black uppercase text-stark-black">Official Merchant UPI ID *</label>
                                         <input
+                                            id="upiId"
+                                            name="upiId"
                                             required
                                             type="text"
                                             value={upiId}
@@ -727,8 +815,10 @@ export function HostEventPage() {
                                         />
                                     </div>
                                     <div className="space-y-2">
-                                        <label className="text-xs font-black uppercase text-stark-black">Registered Payee / Beneficiary Name *</label>
+                                        <label htmlFor="payeeName" className="text-xs font-black uppercase text-stark-black">Registered Payee / Beneficiary Name *</label>
                                         <input
+                                            id="payeeName"
+                                            name="payeeName"
                                             required
                                             type="text"
                                             value={payeeName}
@@ -870,10 +960,12 @@ export function HostEventPage() {
                                         )}
                                     </div>
 
-                                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                                         <div className="sm:col-span-2 space-y-1">
-                                            <label className="text-[11px] font-black uppercase text-stark-black">Challenge Title *</label>
+                                            <label htmlFor={`problem-title-${idx}`} className="text-[11px] font-black uppercase text-stark-black">Challenge Title *</label>
                                             <input
+                                                id={`problem-title-${idx}`}
+                                                name={`problemTitle-${idx}`}
                                                 required
                                                 type="text"
                                                 value={prob.title}
@@ -883,8 +975,10 @@ export function HostEventPage() {
                                             />
                                         </div>
                                         <div className="space-y-1">
-                                            <label className="text-[11px] font-black uppercase text-stark-black">Track / Domain *</label>
+                                            <label htmlFor={`problem-track-${idx}`} className="text-[11px] font-black uppercase text-stark-black">Track / Domain *</label>
                                             <select
+                                                id={`problem-track-${idx}`}
+                                                name={`problemTrack-${idx}`}
                                                 value={prob.track}
                                                 onChange={(e) => handleProblemChange(idx, 'track', e.target.value)}
                                                 className="w-full bg-white border border-stark-black p-2.5 text-xs font-bold"
@@ -901,8 +995,10 @@ export function HostEventPage() {
                                     </div>
 
                                     <div className="space-y-1">
-                                        <label className="text-[11px] font-black uppercase text-stark-black">Problem Brief &amp; Statement *</label>
+                                        <label htmlFor={`problem-desc-${idx}`} className="text-[11px] font-black uppercase text-stark-black">Problem Brief &amp; Statement *</label>
                                         <textarea
+                                            id={`problem-desc-${idx}`}
+                                            name={`problemDescription-${idx}`}
                                             required
                                             rows={2}
                                             value={prob.description}
@@ -913,8 +1009,10 @@ export function HostEventPage() {
                                     </div>
 
                                     <div className="space-y-1">
-                                        <label className="text-[11px] font-black uppercase text-stark-black">Key Deliverables &amp; Requirements</label>
+                                        <label htmlFor={`problem-req-${idx}`} className="text-[11px] font-black uppercase text-stark-black">Key Deliverables &amp; Requirements</label>
                                         <input
+                                            id={`problem-req-${idx}`}
+                                            name={`problemRequirements-${idx}`}
                                             type="text"
                                             value={prob.requirements}
                                             onChange={(e) => handleProblemChange(idx, 'requirements', e.target.value)}
@@ -926,6 +1024,17 @@ export function HostEventPage() {
                             ))}
                         </div>
                     </div>
+
+                    {/* INLINE ERROR BANNER */}
+                    {submitError && (
+                        <div
+                            role="alert"
+                            className="bg-rose-50 border-2 border-rose-600 text-rose-800 p-4 brutal-shadow-lg flex items-start gap-3"
+                        >
+                            <span className="material-symbols-outlined text-rose-600">error</span>
+                            <div className="text-xs font-bold">{submitError}</div>
+                        </div>
+                    )}
 
                     {/* SUBMIT BUTTON */}
                     <div className="bg-pure-white brutal-border brutal-shadow-lg p-6 flex flex-col sm:flex-row items-center justify-between gap-4">
