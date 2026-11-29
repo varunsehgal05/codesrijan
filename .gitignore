@@ -60,6 +60,8 @@ server/*.tmp
 !server/test_srijanbot_qa.mjs
 !server/test_srijanbot_provider_failures.mjs
 !server/export_backup_free.mjs
+!tests/smoke.mjs
+!tests/security-regression.mjs
 *.png
 !public/*.png
 !public/**/*.png

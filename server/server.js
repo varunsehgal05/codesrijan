@@ -23,8 +23,10 @@ import { createServer } from 'http';
 import { Server } from 'socket.io';
 import swaggerJsdoc from 'swagger-jsdoc';
 import swaggerUi from 'swagger-ui-express';
+import rateLimit from 'express-rate-limit';
 
 const app = express();
+app.set('trust proxy', 1);
 
 const swaggerOptions = {
     swaggerDefinition: {
@@ -266,7 +268,7 @@ function validateConversationAttachments(value) {
 export async function logAdminActivity(req, { action, entityType, entityId, description }) {
     try {
         if (!req?.user) return null;
-        const ipAddress = req.headers?.['x-forwarded-for']?.split(',')[0]?.trim() || req.socket?.remoteAddress || req.ip || '127.0.0.1';
+        const ipAddress = req.ip || req.socket?.remoteAddress || '127.0.0.1';
         const userAgent = req.headers?.['user-agent'] || 'unknown';
         const log = await ActivityLog.create({
             id: `log-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
@@ -300,26 +302,20 @@ const connectMongo = async () => {
 
 connectMongo().then(async () => {
     console.log('MongoDB Connected to keyspace', mongoose.connection.name);
-    // Seed only absent accounts with explicitly configured credentials.
-    for (const account of [
-        { email: 'admin@codesrijan.com', id: 'root-admin-01', name: 'CodeSrijan Administrator', role: 'admin', password: process.env.SEED_ADMIN_PASSWORD || 'AdminPassword2026!' },
-        { email: 'student@codesrijan.com', id: 'test-student-01', name: 'Vanguard Hacker', role: 'student', password: process.env.SEED_STUDENT_PASSWORD || 'StudentPassword2026!' },
-        { email: 'judge@codesrijan.com', id: 'canonical-judge-01', name: 'Dr. Aryan Verma (Chief Judge)', role: 'judge', password: process.env.SEED_JUDGE_PASSWORD || 'JudgePassword2026!' },
-        { email: 'mentor@codesrijan.com', id: 'canonical-mentor-01', name: 'Vikram Malhotra (Lead Mentor)', role: 'mentor', password: process.env.SEED_MENTOR_PASSWORD || 'MentorPassword2026!' }
-    ]) {
-        const { password, ...identity } = account;
-        if (password) {
+    // Seed only when explicitly enabled via ALLOW_STARTUP_SEED=true and explicit SEED_*_PASSWORD env vars.
+    if (process.env.ALLOW_STARTUP_SEED === 'true') {
+        for (const account of [
+            { email: 'admin@codesrijan.com', id: 'root-admin-01', name: 'CodeSrijan Administrator', role: 'admin', password: process.env.SEED_ADMIN_PASSWORD },
+            { email: 'student@codesrijan.com', id: 'test-student-01', name: 'Vanguard Hacker', role: 'student', password: process.env.SEED_STUDENT_PASSWORD },
+            { email: 'judge@codesrijan.com', id: 'canonical-judge-01', name: 'Dr. Aryan Verma (Chief Judge)', role: 'judge', password: process.env.SEED_JUDGE_PASSWORD },
+            { email: 'mentor@codesrijan.com', id: 'canonical-mentor-01', name: 'Vikram Malhotra (Lead Mentor)', role: 'mentor', password: process.env.SEED_MENTOR_PASSWORD }
+        ]) {
+            const { password, ...identity } = account;
+            if (!password) continue;
             const existing = await User.findOne({ email: identity.email });
             if (!existing) {
                 await User.create({ ...identity, passwordHash: await bcrypt.hash(password, 12), accountStatus: 'active', emailVerified: true });
                 console.log(`[SYSTEM] Seeded canonical ${identity.role}: ${identity.email}`);
-            } else if (existing.role !== identity.role || !existing.passwordHash) {
-                existing.role = identity.role;
-                existing.accountStatus = 'active';
-                existing.emailVerified = true;
-                existing.passwordHash = await bcrypt.hash(password, 12);
-                await existing.save();
-                console.log(`[SYSTEM] Realigned canonical ${identity.role}: ${identity.email}`);
             }
         }
     }
@@ -375,7 +371,9 @@ app.use(async (req, res, next) => {
             path === '/api/system/status' ||
             path === '/api/settings/public' ||
             path === '/health' ||
-            path === '/api/health'
+            path === '/api/health' ||
+            path === '/api/ready' ||
+            path === '/api/version'
         ) {
             return next();
         }
@@ -412,29 +410,27 @@ app.get('/api/settings/public', (req, res) => {
     });
 });
 
-// Lightweight in-memory rate limiter for auth, host-request, and invite endpoints
-const rateLimitBuckets = new Map();
-const createRateLimiter = (windowMs, maxRequests, label) => (req, res, next) => {
-    const ip = (req.headers['x-forwarded-for']?.toString().split(',')[0] || req.ip || 'unknown').trim();
-    const key = `${label}:${ip}`;
-    const now = Date.now();
-    const bucket = rateLimitBuckets.get(key);
-    if (!bucket || now > bucket.resetAt) {
-        rateLimitBuckets.set(key, { count: 1, resetAt: now + windowMs });
-        return next();
+// Standard express-rate-limit middleware using Express trust-proxy-verified req.ip
+const authRateLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    limit: 30,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {
+        success: false,
+        message: 'Too many authentication requests. Please wait a moment and try again.'
     }
-    bucket.count += 1;
-    if (bucket.count > maxRequests) {
-        return res.status(429).json({
-            success: false,
-            message: 'Too many requests. Please wait a moment and try again.'
-        });
+});
+const hostRequestRateLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    limit: 10,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {
+        success: false,
+        message: 'Too many host-event requests. Please wait a moment and try again.'
     }
-    return next();
-};
-
-const authRateLimiter = createRateLimiter(60 * 1000, 30, 'auth');
-const hostRequestRateLimiter = createRateLimiter(60 * 1000, 10, 'host-request');
+});
 app.use('/api/auth', authRateLimiter);
 app.use('/api/hackathons/host-request', hostRequestRateLimiter);
 
@@ -473,7 +469,7 @@ app.get('/api/version', (req, res) => {
         service: 'codesrijan-api',
         environment: process.env.NODE_ENV || 'production',
         commit: process.env.RENDER_GIT_COMMIT || process.env.GIT_COMMIT || 'unknown',
-        buildTime: SERVER_BOOT_TIME,
+        startedAt: SERVER_BOOT_TIME,
         database: isDbConnected ? 'connected' : 'disconnected'
     });
 });
@@ -2119,7 +2115,7 @@ app.post('/api/hackathons/:id/request-refund', requireAuth, requireRole(['studen
         await reg.save();
 
         // Audit Log
-        const ipAddress = req.headers?.['x-forwarded-for']?.split(',')[0]?.trim() || req.socket?.remoteAddress || req.ip || '127.0.0.1';
+        const ipAddress = req.ip || req.socket?.remoteAddress || '127.0.0.1';
         await ActivityLog.create({
             id: `log-ref-${Date.now()}`,
             userId: req.user.email,
