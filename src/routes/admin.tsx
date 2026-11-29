@@ -71,7 +71,8 @@ function AdminLayout() {
             </div>
             {mobileMenuOpen && <button type="button" aria-label="Close admin navigation" onClick={() => setMobileMenuOpen(false)} className="fixed inset-0 top-16 z-30 bg-black/60 md:hidden" />}
             {/* Sidebar Navigation */}
-            <aside id="admin-navigation" className={`${mobileMenuOpen ? 'flex fixed inset-y-16 left-0 z-40 w-[min(20rem,88vw)] shadow-2xl' : 'hidden'} md:flex md:static md:z-auto md:w-64 md:shadow-none bg-stark-black text-pure-white border-r-4 border-electric-blue flex-col md:h-[calc(100vh-65px)] md:sticky md:top-[65px] shrink-0`}>
+            <aside id="admin-navigation" className={`${mobileMenuOpen ? 'flex fixed inset-y-16 left-0 z-40 w-[min(20rem,88vw)] shadow-2xl' : 'hidden'} md:flex md:static md:z-auto md:w-64 md:shadow-none bg-stark-black text-pure-white border-r-4 border-electric-blue flex-col md:self-stretch shrink-0`}>
+                <div className="flex flex-col h-full md:sticky md:top-[62px] md:h-[calc(100vh-62px)]">
                 <div className="p-5 border-b-2 border-electric-blue shrink-0 flex items-center gap-3">
                     <img src="/codesrijan-icon.png" alt="CodeSrijan Logo" className="w-8 h-8 object-contain bg-white rounded-xs p-1" />
                     <h1 className="font-headline-md text-headline-md italic tracking-tighter">
@@ -111,6 +112,7 @@ function AdminLayout() {
                         <span className="material-symbols-outlined text-sm">home</span>
                         Return To Platform
                     </Link>
+                </div>
                 </div>
             </aside>
 
