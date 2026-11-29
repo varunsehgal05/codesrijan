@@ -75,7 +75,7 @@ async function run() {
       limit: 5,
       standardHeaders: true,
       legacyHeaders: false,
-      keyGenerator: (req) => resolveClientIp(req),
+      keyGenerator: (req) => ipKeyGenerator(resolveClientIp(req), 56),
       validate: { xForwardedForHeader: false, keyGeneratorIpFallback: false },
     })
   );
