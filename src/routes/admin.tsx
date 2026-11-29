@@ -130,7 +130,7 @@ function AdminLayout() {
             </aside>
 
             {/* Main Content Area */}
-            <main className="flex-grow flex-1 bg-surface-container-lowest bg-pattern relative z-0 min-w-0 overflow-x-hidden">
+            <main className="flex-grow flex-1 bg-surface-container-lowest bg-pattern relative z-0 min-w-0 overflow-x-hidden pb-24">
                 <div className="bg-pure-white border-b-2 border-stark-black px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2.5 min-w-0">
                         <span className="material-symbols-outlined text-electric-blue text-lg shrink-0">{activeMeta.icon}</span>

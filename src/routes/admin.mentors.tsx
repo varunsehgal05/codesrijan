@@ -134,36 +134,39 @@ function AdminMentors() {
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
           {mentors.map(m => (
-            <div key={m.id} className="bg-pure-white p-6 brutal-border shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] hover:-translate-y-1 hover:shadow-[8px_8px_0px_0px_rgba(0,0,0,1)] transition-all flex flex-col justify-between group relative">
-              <div className="absolute top-4 right-4 flex gap-1.5 opacity-90 group-hover:opacity-100 transition-opacity">
-                <button 
-                  onClick={() => { setEditingMentor({...m}); setIsModalOpen(true); }} 
-                  className="p-1.5 bg-surface-bright border-2 border-stark-black hover:bg-electric-blue hover:text-pure-white transition-colors cursor-pointer"
-                  title="Modify Mentor"
-                >
-                  <span className="material-symbols-outlined text-[16px]">edit</span>
-                </button>
-                <button 
-                  onClick={() => setMentorToDeactivate({ id: m.id, name: m.name })} 
-                  className="p-1.5 bg-surface-bright border-2 border-stark-black text-error hover:bg-error hover:text-pure-white transition-colors cursor-pointer"
-                  title="Deactivate Mentor"
-                >
-                  <span className="material-symbols-outlined text-[16px]">delete</span>
-                </button>
-              </div>
-
+            <div key={m.id} className="bg-pure-white p-6 brutal-border shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] hover:-translate-y-1 hover:shadow-[8px_8px_0px_0px_rgba(0,0,0,1)] transition-all flex flex-col justify-between group">
               <div>
-                <div className="flex items-center gap-4 mb-4">
-                  {m.profileImage ? (
-                    <img src={m.profileImage} alt={m.name} className="w-12 h-12 rounded-full brutal-border object-cover shrink-0" />
-                  ) : (
-                    <div className="w-12 h-12 rounded-full bg-stark-black flex items-center justify-center text-pure-white brutal-border shrink-0 font-bold">
-                      {m.name ? m.name.charAt(0).toUpperCase() : 'M'}
+                <div className="flex items-start justify-between gap-3 mb-4">
+                  <div className="flex items-center gap-3 min-w-0 flex-1">
+                    {m.profileImage ? (
+                      <img src={m.profileImage} alt={m.name} className="w-12 h-12 rounded-full brutal-border object-cover shrink-0" />
+                    ) : (
+                      <div className="w-12 h-12 rounded-full bg-stark-black flex items-center justify-center text-pure-white brutal-border shrink-0 font-bold">
+                        {m.name ? m.name.charAt(0).toUpperCase() : 'M'}
+                      </div>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <h3 className="font-headline-sm uppercase text-stark-black font-bold truncate" title={m.name}>{m.name}</h3>
+                      <p className="font-code-snippet text-[11px] text-on-surface-variant truncate" title={m.email}>{m.email}</p>
                     </div>
-                  )}
-                  <div className="overflow-hidden pr-12">
-                    <h3 className="font-headline-sm uppercase text-stark-black font-bold truncate">{m.name}</h3>
-                    <p className="font-code-snippet text-[11px] text-on-surface-variant truncate">{m.email}</p>
+                  </div>
+                  <div className="flex gap-1.5 shrink-0">
+                    <button 
+                      type="button"
+                      onClick={() => { setEditingMentor({...m}); setIsModalOpen(true); }} 
+                      className="p-1.5 bg-surface-bright border-2 border-stark-black hover:bg-electric-blue hover:text-pure-white transition-colors cursor-pointer"
+                      title="Modify Mentor"
+                    >
+                      <span className="material-symbols-outlined text-[16px]">edit</span>
+                    </button>
+                    <button 
+                      type="button"
+                      onClick={() => setMentorToDeactivate({ id: m.id, name: m.name })} 
+                      className="p-1.5 bg-surface-bright border-2 border-stark-black text-error hover:bg-error hover:text-pure-white transition-colors cursor-pointer"
+                      title="Deactivate Mentor"
+                    >
+                      <span className="material-symbols-outlined text-[16px]">delete</span>
+                    </button>
                   </div>
                 </div>
 
