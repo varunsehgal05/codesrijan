@@ -24,7 +24,7 @@ import { createServer } from 'http';
 import { Server } from 'socket.io';
 import swaggerJsdoc from 'swagger-jsdoc';
 import swaggerUi from 'swagger-ui-express';
-import rateLimit from 'express-rate-limit';
+import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
 
 const app = express();
 app.set('trust proxy', 1);
@@ -344,17 +344,21 @@ connectMongo().then(async () => {
     const defaultSponsorIds = ["sp-1", "sp-2", "sp-3", "sp-4", "sp-5"];
     const existingDefaults = await Sponsor.countDocuments({ id: { $in: defaultSponsorIds } });
     
-    if (existingDefaults < 5) {
-        await Sponsor.deleteMany({ id: { $in: defaultSponsorIds } }); // clear partials
+    if (process.env.NODE_ENV !== 'production' && existingDefaults < 5) {
+        // Only insert missing default sponsors in non-production without overwriting customized ones.
+        const existingDocs = await Sponsor.find({ id: { $in: defaultSponsorIds } }, { id: 1 }).lean();
+        const existingSet = new Set(existingDocs.map((s) => s.id));
         const defaultSponsors = [
             { id: "sp-1", name: "Google Cloud", tier: "Title Sponsor", logo: "/logos/google-cloud.svg", description: "Providing AI & Cloud Computing infrastructure for hackathon projects.", website: "https://cloud.google.com", isPublished: true, order: 1 },
             { id: "sp-2", name: "Vercel", tier: "Platinum", logo: "/logos/vercel.svg", description: "Empowering developers to build and deploy web applications instantly.", website: "https://vercel.com", isPublished: true, order: 2 },
             { id: "sp-3", name: "Firebase", tier: "Gold", logo: "/logos/firebase.svg", description: "Realtime backend identity & database infrastructure.", website: "https://firebase.google.com", isPublished: true, order: 3 },
             { id: "sp-4", name: "GitHub", tier: "Gold", logo: "/logos/github.svg", description: "The premier developer platform for version control & collaboration.", website: "https://github.com", isPublished: true, order: 4 },
             { id: "sp-5", name: "Intel", tier: "Hardware Partner", logo: "/logos/intel.svg", description: "Sponsoring high-performance computing hardware prizes.", website: "https://intel.com", isPublished: true, order: 5 }
-        ];
-        await Sponsor.insertMany(defaultSponsors);
-        console.log("[SYSTEM] Missing Default Corporate Sponsors seeded.");
+        ].filter((s) => !existingSet.has(s.id));
+        if (defaultSponsors.length > 0) {
+            await Sponsor.insertMany(defaultSponsors);
+            console.log("[SYSTEM] Missing Default Corporate Sponsors seeded.");
+        }
     }
 
     try {
@@ -431,13 +435,15 @@ app.get('/api/settings/public', (req, res) => {
     });
 });
 
-// Standard express-rate-limit middleware using validated CF-Connecting-IP / req.ip
+// Standard express-rate-limit middleware using validated CF-Connecting-IP / req.ip + IPv6 /56 normalization
+const getRateLimitKey = (req) => ipKeyGenerator(resolveClientIp(req), 56);
+
 const authRateLimiter = rateLimit({
     windowMs: 60 * 1000,
     limit: 30,
     standardHeaders: true,
     legacyHeaders: false,
-    keyGenerator: (req) => resolveClientIp(req),
+    keyGenerator: getRateLimitKey,
     validate: { xForwardedForHeader: false, keyGeneratorIpFallback: false },
     message: {
         success: false,
@@ -449,7 +455,7 @@ const hostRequestRateLimiter = rateLimit({
     limit: 10,
     standardHeaders: true,
     legacyHeaders: false,
-    keyGenerator: (req) => resolveClientIp(req),
+    keyGenerator: getRateLimitKey,
     validate: { xForwardedForHeader: false, keyGeneratorIpFallback: false },
     message: {
         success: false,

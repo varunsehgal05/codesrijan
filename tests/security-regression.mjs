@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import net from 'node:net';
 import express from 'express';
-import rateLimit from 'express-rate-limit';
+import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
 
 const results = [];
 
@@ -44,9 +44,27 @@ async function run() {
   assert.equal(serverSource.includes('const ipAddress = resolveClientIp(req);'), true, 'logAdminActivity must use resolveClientIp');
   results.push({ name: 'Maintenance bypass, startedAt & resolveClientIp', status: 'PASS' });
 
-  // 3. Verify invalid CF-Connecting-IP falls back safely and spoofed X-Forwarded-For cannot bypass rate limit
+  // 3. Verify invalid CF-Connecting-IP falls back safely, IPv6 /56 normalization, and spoofed X-Forwarded-For resistance
   assert.equal(resolveClientIp({ headers: { 'cf-connecting-ip': 'not-an-ip' }, ip: '198.51.100.10' }), '198.51.100.10');
   assert.equal(resolveClientIp({ headers: { 'cf-connecting-ip': '198.51.100.77' }, ip: '10.0.0.1' }), '198.51.100.77');
+
+  // IPv6 /56 normalization & IPv4 individuality
+  assert.equal(
+    ipKeyGenerator('2001:db8:abcd:0012::1', 56),
+    ipKeyGenerator('2001:db8:abcd:0099::99', 56),
+    'Two IPv6 addresses in the same /56 must produce the same key'
+  );
+  assert.notEqual(
+    ipKeyGenerator('2001:db8:abcd:0100::1', 56),
+    ipKeyGenerator('2001:db8:abcd:0200::1', 56),
+    'IPv6 addresses in different /56 subnets must produce different keys'
+  );
+  assert.notEqual(
+    ipKeyGenerator('198.51.100.1', 56),
+    ipKeyGenerator('198.51.100.2', 56),
+    'Distinct IPv4 addresses must remain individually identifiable'
+  );
+  results.push({ name: 'IPv6 /56 normalization & IPv4 individuality', status: 'PASS' });
 
   const app = express();
   app.set('trust proxy', 1);
