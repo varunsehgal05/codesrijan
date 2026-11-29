@@ -1647,103 +1647,182 @@ export default function AdminHackathons() {
 
                         {/* Lifecycle Status & Controls */}
                         <div className="p-4 bg-surface-container brutal-border flex flex-col gap-3 font-mono text-xs">
-                            <div className="flex justify-between items-center">
-                                <span className="font-bold uppercase text-zinc-600">Current Arena State:</span>
-                                <span className="font-black px-2.5 py-1 bg-stark-black text-[#00E5FF] uppercase brutal-border">
-                                    {managingHackathon.status?.replace("_", " ")}
+                            <div className="flex flex-wrap justify-between items-center gap-2">
+                                <div>
+                                    <span className="font-bold uppercase text-zinc-600 block">Current Event Stage</span>
+                                    <p className="text-[11px] text-zinc-600 mt-0.5">
+                                        {managingHackathon.status === "draft" && "Hidden from public. Click 'Open Registration' to publish and accept teams."}
+                                        {managingHackathon.status === "registration_open" && "Live for sign-ups. Teams can register and form squads."}
+                                        {managingHackathon.status === "registration_closed" && "Sign-ups are closed. Start Hacking when the event begins."}
+                                        {managingHackathon.status === "ongoing" && "Hacking is live and teams can submit their projects."}
+                                        {managingHackathon.status === "judging" && "Submissions are locked. Judges can score projects."}
+                                        {managingHackathon.status === "completed" && "Event concluded. Results and certificates are finalized."}
+                                    </p>
+                                </div>
+                                <span className="font-black px-2.5 py-1 bg-stark-black text-[#00E5FF] uppercase brutal-border shrink-0">
+                                    {(managingHackathon.status || "draft").replace(/_/g, " ")}
                                 </span>
                             </div>
 
-                            <span className="font-bold uppercase text-xs text-stark-black mt-2">Trigger Lifecycle Transition:</span>
-                            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                            <div className="pt-2 border-t border-zinc-300 space-y-2">
+                                <span className="font-bold uppercase text-xs text-stark-black block">
+                                    Change Event Stage (Click a step below):
+                                </span>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                    {[
+                                        {
+                                            action: "open-registration",
+                                            title: "1. Open Registration",
+                                            desc: "Publish event & allow team sign-ups",
+                                            activeWhen: ["registration_open"],
+                                            nextWhen: ["draft", "registration_closed"],
+                                            style: "bg-emerald-400 hover:bg-emerald-500 text-stark-black",
+                                        },
+                                        {
+                                            action: "close-registration",
+                                            title: "2. Close Registration",
+                                            desc: "Stop new team registrations",
+                                            activeWhen: ["registration_closed"],
+                                            nextWhen: ["registration_open"],
+                                            style: "bg-amber-400 hover:bg-amber-500 text-stark-black",
+                                        },
+                                        {
+                                            action: "open-submissions",
+                                            title: "3. Start Hacking",
+                                            desc: "Allow teams to build & submit projects",
+                                            activeWhen: ["ongoing"],
+                                            nextWhen: ["registration_closed", "registration_open"],
+                                            style: "bg-[#00E5FF] hover:bg-[#00c4db] text-stark-black",
+                                        },
+                                        {
+                                            action: "close-submissions",
+                                            title: "4. Start Judging",
+                                            desc: "Lock submissions & open judge scoring",
+                                            activeWhen: ["judging"],
+                                            nextWhen: ["ongoing"],
+                                            style: "bg-[#FFD700] hover:bg-amber-300 text-stark-black",
+                                        },
+                                        {
+                                            action: "complete",
+                                            title: "5. Conclude Event",
+                                            desc: "Finalize winners & unlock certificates",
+                                            activeWhen: ["completed"],
+                                            nextWhen: ["judging"],
+                                            style: "bg-stark-black hover:bg-zinc-800 text-pure-white",
+                                        },
+                                    ].map((step) => {
+                                        const currentStatus = managingHackathon.status || "draft";
+                                        const isCurrent = step.activeWhen.includes(currentStatus);
+                                        const isRecommended = step.nextWhen.includes(currentStatus);
+                                        return (
+                                            <button
+                                                key={step.action}
+                                                type="button"
+                                                onClick={() => changeState(managingHackathon.id, step.action)}
+                                                className={`p-2.5 brutal-border text-left transition-all cursor-pointer flex flex-col gap-0.5 ${step.style} ${
+                                                    isCurrent ? "ring-2 ring-offset-1 ring-stark-black opacity-90" : ""
+                                                }`}
+                                            >
+                                                <div className="flex items-center justify-between gap-2">
+                                                    <span className="font-black uppercase text-[11px]">{step.title}</span>
+                                                    {isCurrent && (
+                                                        <span className="text-[9px] font-black uppercase px-1.5 py-0.5 bg-white text-black border border-black">
+                                                            Current
+                                                        </span>
+                                                    )}
+                                                    {!isCurrent && isRecommended && (
+                                                        <span className="text-[9px] font-black uppercase px-1.5 py-0.5 bg-black text-white">
+                                                            Next Step
+                                                        </span>
+                                                    )}
+                                                </div>
+                                                <span className="text-[10px] opacity-85 font-sans font-semibold">{step.desc}</span>
+                                            </button>
+                                        );
+                                    })}
+                                </div>
+                            </div>
+
+                            {/* Separate Problem Statement Visibility Control */}
+                            <div className="pt-2 border-t border-zinc-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                <div>
+                                    <span className="font-bold uppercase text-xs text-stark-black block">
+                                        Problem Statements: {managingHackathon.problemStatementsRevealed ? "Visible to Participants" : "Hidden (Classified)"}
+                                    </span>
+                                    <p className="text-[10px] text-zinc-600">
+                                        Controls whether hackers can see the challenge statements on the event page.
+                                    </p>
+                                </div>
                                 <button
-                                    onClick={() => changeState(managingHackathon.id, "open-registration")}
-                                    className="p-2 bg-emerald-400 text-stark-black font-bold uppercase brutal-border hover:bg-emerald-500 cursor-pointer text-center"
-                                >
-                                    OPEN REG
-                                </button>
-                                <button
-                                    onClick={() => changeState(managingHackathon.id, "close-registration")}
-                                    className="p-2 bg-amber-400 text-stark-black font-bold uppercase brutal-border hover:bg-amber-500 cursor-pointer text-center"
-                                >
-                                    CLOSE REG
-                                </button>
-                                <button
-                                    onClick={() => changeState(managingHackathon.id, "open-submissions")}
-                                    className="p-2 bg-[#00E5FF] text-stark-black font-bold uppercase brutal-border hover:bg-[#00c4db] cursor-pointer text-center"
-                                >
-                                    START HACK
-                                </button>
-                                <button
-                                    onClick={() => changeState(managingHackathon.id, "close-submissions")}
-                                    className="p-2 bg-[#FFD700] text-stark-black font-bold uppercase brutal-border hover:bg-amber-300 cursor-pointer text-center"
-                                >
-                                    EVAL PHASE
-                                </button>
-                                <button
-                                    onClick={() => changeState(managingHackathon.id, "complete")}
-                                    className="p-2 bg-stark-black text-pure-white font-bold uppercase brutal-border hover:bg-zinc-800 cursor-pointer text-center"
-                                >
-                                    CONCLUDE
-                                </button>
-                                <button
+                                    type="button"
                                     onClick={() => toggleProblemReveal(managingHackathon.id, !!managingHackathon.problemStatementsRevealed)}
-                                    className={`p-2 font-bold uppercase brutal-border cursor-pointer text-center ${
-                                        managingHackathon.problemStatementsRevealed ? "bg-rose-400 text-black" : "bg-emerald-400 text-black"
+                                    className={`px-3 py-2 font-bold uppercase brutal-border cursor-pointer text-[11px] shrink-0 ${
+                                        managingHackathon.problemStatementsRevealed ? "bg-rose-400 hover:bg-rose-500 text-black" : "bg-emerald-400 hover:bg-emerald-500 text-black"
                                     }`}
                                 >
-                                    {managingHackathon.problemStatementsRevealed ? "HIDE PS" : "REVEAL PS"}
+                                    {managingHackathon.problemStatementsRevealed ? "Hide Problems" : "Reveal Problems"}
                                 </button>
                             </div>
                         </div>
 
                         {/* Direct Hub Links */}
-                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-xs">
-                            <Link
-                                to="/admin/teams"
-                                className="p-3 bg-surface-container-lowest brutal-border text-center hover:bg-[#00E5FF]/20 font-bold uppercase"
-                            >
-                                <span className="material-symbols-outlined text-lg block mb-1">groups</span>
-                                Squads
-                            </Link>
-                            <Link
-                                to="/admin/submissions"
-                                className="p-3 bg-surface-container-lowest brutal-border text-center hover:bg-[#00E5FF]/20 font-bold uppercase"
-                            >
-                                <span className="material-symbols-outlined text-lg block mb-1">code</span>
-                                Submissions
-                            </Link>
-                            <Link
-                                to="/admin/problems"
-                                className="p-3 bg-surface-container-lowest brutal-border text-center hover:bg-[#00E5FF]/20 font-bold uppercase"
-                            >
-                                <span className="material-symbols-outlined text-lg block mb-1">psychology</span>
-                                Problems
-                            </Link>
-                            <Link
-                                to="/admin/certificates"
-                                className="p-3 bg-surface-container-lowest brutal-border text-center hover:bg-[#00E5FF]/20 font-bold uppercase"
-                            >
-                                <span className="material-symbols-outlined text-lg block mb-1">workspace_premium</span>
-                                Certificates
-                            </Link>
+                        <div className="space-y-1.5">
+                            <span className="font-mono font-bold uppercase text-[11px] text-zinc-600 block">
+                                Jump To Section:
+                            </span>
+                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-xs">
+                                <Link
+                                    to="/admin/teams"
+                                    className="p-3 bg-surface-container-lowest brutal-border hover:bg-[#00E5FF]/20 flex flex-col items-center justify-center text-center gap-1"
+                                >
+                                    <span className="material-symbols-outlined text-lg">groups</span>
+                                    <span className="font-bold uppercase">Squads</span>
+                                    <span className="text-[10px] text-zinc-500 font-sans">Manage teams</span>
+                                </Link>
+                                <Link
+                                    to="/admin/submissions"
+                                    className="p-3 bg-surface-container-lowest brutal-border hover:bg-[#00E5FF]/20 flex flex-col items-center justify-center text-center gap-1"
+                                >
+                                    <span className="material-symbols-outlined text-lg">code</span>
+                                    <span className="font-bold uppercase">Submissions</span>
+                                    <span className="text-[10px] text-zinc-500 font-sans">Review projects</span>
+                                </Link>
+                                <Link
+                                    to="/admin/problems"
+                                    className="p-3 bg-surface-container-lowest brutal-border hover:bg-[#00E5FF]/20 flex flex-col items-center justify-center text-center gap-1"
+                                >
+                                    <span className="material-symbols-outlined text-lg">psychology</span>
+                                    <span className="font-bold uppercase">Problems</span>
+                                    <span className="text-[10px] text-zinc-500 font-sans">Edit challenges</span>
+                                </Link>
+                                <Link
+                                    to="/admin/certificates"
+                                    className="p-3 bg-surface-container-lowest brutal-border hover:bg-[#00E5FF]/20 flex flex-col items-center justify-center text-center gap-1"
+                                >
+                                    <span className="material-symbols-outlined text-lg">workspace_premium</span>
+                                    <span className="font-bold uppercase">Certificates</span>
+                                    <span className="text-[10px] text-zinc-500 font-sans">Issue awards</span>
+                                </Link>
+                            </div>
                         </div>
 
                         <div className="flex justify-between items-center pt-3 border-t-2 border-stark-black">
                             <button
+                                type="button"
                                 onClick={() => {
                                     setManagingHackathon(null);
                                     openEditWizard(managingHackathon);
                                 }}
                                 className="px-4 py-2 bg-surface-bright text-stark-black font-label-bold uppercase brutal-border text-xs cursor-pointer hover:bg-zinc-200"
                             >
-                                EDIT ALL PARAMETERS
+                                Edit Event Details
                             </button>
                             <button
+                                type="button"
                                 onClick={() => setManagingHackathon(null)}
                                 className="px-5 py-2 bg-stark-black text-pure-white font-label-bold uppercase brutal-border text-xs cursor-pointer hover:bg-zinc-800"
                             >
-                                CLOSE HUB
+                                Close
                             </button>
                         </div>
                     </div>
