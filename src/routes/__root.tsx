@@ -18,6 +18,7 @@ import { Navbar } from "../components/layout/Navbar";
 import { Footer } from "../components/layout/Footer";
 import { Toaster } from "react-hot-toast";
 import { AutoLogoutManager } from "../components/AutoLogoutManager";
+import { PageLoadingScreen } from "../components/layout/PageLoadingScreen";
 
 function NotFoundComponent() {
   return (
@@ -151,6 +152,7 @@ function RootComponent() {
             <Outlet key={routerState.location.pathname} />
             {!isAdminRoute && !isRolePortal && <Footer />}
           </div>
+          <AppLoadingOverlay />
           {!isRolePortal && <ChatBotWidget />}
           <Toaster position="bottom-right" toastOptions={{
             className: 'brutal-border font-label-bold rounded-none',
@@ -168,21 +170,44 @@ function RootComponent() {
   );
 }
 
+function AppLoadingOverlay() {
+  const { isLoaded } = useAppStore();
+  const pathname = useRouterState({ select: (state) => state.location.pathname });
+  const isAuthenticationRoute = [
+    "/login",
+    "/register",
+    "/auth/otp",
+    "/auth/forgot-password",
+    "/auth/reset-password",
+  ].includes(pathname);
+  if (isLoaded || isAuthenticationRoute) return null;
+
+  return (
+    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-background" data-testid="app-loading-overlay">
+      <PageLoadingScreen />
+    </div>
+  );
+}
+
+let lastSystemStatusCheckAt = 0;
+let cachedMaintenanceMode = false;
+
 function MaintenanceGuard({ children }: { children: ReactNode }) {
   const { currentUser } = useAppStore();
   const routerState = useRouterState();
   const pathname = routerState.location.pathname;
-  const [maintenanceMode, setMaintenanceMode] = useState(false);
+  const [maintenanceMode, setMaintenanceMode] = useState(cachedMaintenanceMode);
 
   useEffect(() => {
+    const now = Date.now();
+    if (now - lastSystemStatusCheckAt < 60_000) return;
+    lastSystemStatusCheckAt = now;
     const API_URL = (import.meta.env.VITE_API_URL ? (import.meta.env.VITE_API_URL.endsWith('/api') ? import.meta.env.VITE_API_URL : import.meta.env.VITE_API_URL + '/api') : 'https://codesrijan-api-6tfr.onrender.com/api');
-    axios.get(`${API_URL}/system/status`)
+    axios.get(`${API_URL}/system/status`, { timeout: 5000 })
       .then(res => {
-        if (res.data?.maintenanceMode === true) {
-          setMaintenanceMode(true);
-        } else {
-          setMaintenanceMode(false);
-        }
+        const active = res.data?.maintenanceMode === true;
+        cachedMaintenanceMode = active;
+        setMaintenanceMode(active);
       })
       .catch(() => {});
   }, [pathname]);

@@ -4,6 +4,10 @@ const URL = 'http://localhost:5173';
 const API_URL = 'https://codesrijan-api.onrender.com/api';
 
 test.describe('Live Production E2E Suite', () => {
+  test.skip(
+    process.env.ALLOW_LIVE_MUTATING_QA !== 'true',
+    'This suite registers live accounts and submits/locks production team data. Set ALLOW_LIVE_MUTATING_QA=true only for a disposable environment with verified cleanup.'
+  );
   test.describe.configure({ mode: 'serial' });
 
   let teamName = `LiveTeam-${Date.now()}`;

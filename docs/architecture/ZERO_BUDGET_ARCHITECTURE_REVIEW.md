@@ -25,4 +25,4 @@
 
 1. **Storage Optimization:** Binary uploads are compressed on the client before transmission. Profile pictures and UPI QR codes are stored as optimized data strings, preserving database capacity.
 2. **Bandwidth Preservation:** Static SVG sponsor logos and assets are served directly from the Vercel edge CDN with immutable cache-control headers, avoiding origin backend traffic.
-3. **No Hidden Costs:** All automated testing scripts use free local headless Chrome engines (`puppeteer` and `puppeteer-core`) connecting to the user's existing Chrome profile on port 9222 without paid cloud browser farms (BrowserStack, Saucelabs).
+3. **No Hidden Costs:** Browser checks use Playwright with locally installed Chrome; no paid cloud browser farm is required. Current source, tests, and package scripts do not use Puppeteer.

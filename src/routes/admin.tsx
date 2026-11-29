@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { createFileRoute, Outlet, Link, useRouterState, useNavigate } from "@tanstack/react-router";
 import { useAppStore } from "../lib/store";
 import { toast } from "react-hot-toast";
@@ -11,7 +11,10 @@ const ADMIN_LINKS = [
     { label: "Platform Health", path: "/admin/health", icon: "health_and_safety" },
     { label: "Operations Hub", path: "/admin/operations", icon: "tune" },
     { label: "Payment Review", path: "/admin/payments", icon: "receipt_long" },
+    { label: "Analytics", path: "/admin/analytics", icon: "monitoring" },
     { label: "Hackathons", path: "/admin/hackathons", icon: "event" },
+    { label: "Event Schedule", path: "/admin/schedule", icon: "calendar_month" },
+    { label: "Gallery", path: "/admin/gallery", icon: "photo_library" },
     { label: "Participants", path: "/admin/users", icon: "person" },
     { label: "Teams", path: "/admin/teams", icon: "groups" },
     { label: "Problems", path: "/admin/problems", icon: "extension" },
@@ -33,6 +36,7 @@ function AdminLayout() {
     const activeRoute = useRouterState({ select: (s) => s.location.pathname });
     const { currentUser, isLoaded, logout } = useAppStore();
     const navigate = useNavigate();
+    const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
     useEffect(() => {
         const token = typeof localStorage !== 'undefined' ? localStorage.getItem('codesrijan_auth_token') : null;
         if (isLoaded) {
@@ -58,8 +62,16 @@ function AdminLayout() {
 
     return (
         <div className="min-h-[calc(100vh-65px)] bg-background text-on-background flex flex-col md:flex-row font-body-md overflow-x-hidden">
+            <div className="md:hidden flex items-center justify-between bg-stark-black text-pure-white border-b-2 border-electric-blue p-3">
+                <span className="font-label-bold uppercase tracking-wide">Admin Console</span>
+                <button type="button" aria-controls="admin-navigation" aria-expanded={mobileMenuOpen} onClick={() => setMobileMenuOpen(open => !open)} className="flex items-center gap-2 border-2 border-white px-3 py-2 font-bold uppercase text-xs">
+                    <span className="material-symbols-outlined" aria-hidden="true">{mobileMenuOpen ? 'close' : 'menu'}</span>
+                    {mobileMenuOpen ? 'Close menu' : 'Menu'}
+                </button>
+            </div>
+            {mobileMenuOpen && <button type="button" aria-label="Close admin navigation" onClick={() => setMobileMenuOpen(false)} className="fixed inset-0 top-16 z-30 bg-black/60 md:hidden" />}
             {/* Sidebar Navigation */}
-            <aside className="w-full md:w-64 bg-stark-black text-pure-white border-r-4 border-electric-blue flex flex-col md:h-[calc(100vh-65px)] md:sticky md:top-[65px] shrink-0">
+            <aside id="admin-navigation" className={`${mobileMenuOpen ? 'flex fixed inset-y-16 left-0 z-40 w-[min(20rem,88vw)] shadow-2xl' : 'hidden'} md:flex md:static md:z-auto md:w-64 md:shadow-none bg-stark-black text-pure-white border-r-4 border-electric-blue flex-col md:h-[calc(100vh-65px)] md:sticky md:top-[65px] shrink-0`}>
                 <div className="p-5 border-b-2 border-electric-blue shrink-0 flex items-center gap-3">
                     <img src="/codesrijan-icon.png" alt="CodeSrijan Logo" className="w-8 h-8 object-contain bg-white rounded-xs p-1" />
                     <h1 className="font-headline-md text-headline-md italic tracking-tighter">
@@ -71,7 +83,7 @@ function AdminLayout() {
                     {ADMIN_LINKS.map(link => {
                         const isActive = activeRoute === link.path || (link.path !== '/admin' && activeRoute.startsWith(link.path));
                         return (
-                            <Link key={link.path} to={link.path} className={`flex items-center gap-3 px-4 py-3 font-label-md transition-all brutal-border ${isActive ? 'bg-electric-blue text-pure-white translate-x-2 brutal-shadow' : 'bg-stark-black text-pure-white hover:bg-electric-blue/20 hover:translate-x-1'}`}>
+                            <Link key={link.path} to={link.path} onClick={() => setMobileMenuOpen(false)} className={`flex items-center gap-3 px-4 py-3 font-label-md transition-all brutal-border ${isActive ? 'bg-electric-blue text-pure-white translate-x-2 brutal-shadow' : 'bg-stark-black text-pure-white hover:bg-electric-blue/20 hover:translate-x-1'}`}>
                                 <span className="material-symbols-outlined">{link.icon}</span>
                                 {link.label}
                             </Link>

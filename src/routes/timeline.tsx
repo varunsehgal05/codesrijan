@@ -199,7 +199,6 @@ export function TimelinePage() {
                     hackathonMode: h.mode || 'hybrid',
                     entryType: h.entryType || (h.fee > 0 ? 'paid' : 'free'),
                     location: h.venue || (h.mode === 'offline' ? 'Main Campus Auditorium' : 'CodeSrijan Virtual Arena & Stage'),
-                    meetingUrl: (h.mode === 'online' || !h.venue) ? 'https://meet.google.com/codesrijan-hackathon' : undefined,
                     status,
                     isCurrentPhase: status === 'ongoing',
                     ...p
@@ -216,7 +215,7 @@ export function TimelinePage() {
                 const data: Milestone[] = Array.isArray(res.data) && res.data.length > 0 ? res.data : [];
                 if (data.length > 0) {
                     setMilestones(data);
-                    if (!selectedHackathonId) setSelectedHackathonId(data[0].hackathonId);
+                    if (!selectedHackathonId && data[0]?.hackathonId) setSelectedHackathonId(data[0].hackathonId);
                     setLoading(false);
                 } else {
                     // Fallback to active hackathons
@@ -224,7 +223,7 @@ export function TimelinePage() {
                         .then(hRes => {
                             const fallback = buildMilestonesFromHackathons(Array.isArray(hRes.data) ? hRes.data : []);
                             setMilestones(fallback);
-                            if (fallback.length > 0 && !selectedHackathonId) {
+                            if (fallback[0]?.hackathonId && !selectedHackathonId) {
                                 setSelectedHackathonId(fallback[0].hackathonId);
                             }
                             setLoading(false);
@@ -232,7 +231,7 @@ export function TimelinePage() {
                         .catch(() => {
                             const fallback = buildMilestonesFromHackathons([]);
                             setMilestones(fallback);
-                            if (fallback.length > 0 && !selectedHackathonId) {
+                            if (fallback[0]?.hackathonId && !selectedHackathonId) {
                                 setSelectedHackathonId(fallback[0].hackathonId);
                             }
                             setLoading(false);
@@ -245,7 +244,7 @@ export function TimelinePage() {
                     .then(hRes => {
                         const fallback = buildMilestonesFromHackathons(Array.isArray(hRes.data) ? hRes.data : []);
                         setMilestones(fallback);
-                        if (fallback.length > 0 && !selectedHackathonId) {
+                        if (fallback[0]?.hackathonId && !selectedHackathonId) {
                             setSelectedHackathonId(fallback[0].hackathonId);
                         }
                         setLoading(false);
@@ -253,7 +252,7 @@ export function TimelinePage() {
                     .catch(() => {
                         const fallback = buildMilestonesFromHackathons([]);
                         setMilestones(fallback);
-                        if (fallback.length > 0 && !selectedHackathonId) {
+                        if (fallback[0]?.hackathonId && !selectedHackathonId) {
                             setSelectedHackathonId(fallback[0].hackathonId);
                         }
                         setLoading(false);
@@ -269,8 +268,8 @@ export function TimelinePage() {
                 map.set(m.hackathonId, {
                     id: m.hackathonId,
                     name: m.hackathonName || m.hackathonId,
-                    entryType: m.entryType,
-                    mode: m.hackathonMode
+                    ...(m.entryType ? { entryType: m.entryType } : {}),
+                    ...(m.hackathonMode ? { mode: m.hackathonMode } : {})
                 });
             }
         }
@@ -298,9 +297,6 @@ export function TimelinePage() {
         });
         if (upcoming) return { ...upcoming, isLive: false };
 
-        if (activeHackathonMilestones.length > 0) {
-            return { ...activeHackathonMilestones[activeHackathonMilestones.length - 1], isLive: false };
-        }
         return null;
     }, [activeHackathonMilestones, now]);
 
@@ -324,6 +320,7 @@ export function TimelinePage() {
     const formatDate = (isoString: string) => {
         if (!isoString) return 'Date Pending';
         const d = new Date(isoString);
+        if (!Number.isFinite(d.getTime())) return 'Date Pending';
         return d.toLocaleDateString(undefined, {
             weekday: 'short',
             month: 'short',
@@ -337,6 +334,7 @@ export function TimelinePage() {
     const formatUTC = (isoString: string) => {
         if (!isoString) return '';
         const d = new Date(isoString);
+        if (!Number.isFinite(d.getTime())) return '';
         return d.toISOString().replace('T', ' ').substring(0, 16) + ' UTC';
     };
 
@@ -437,9 +435,17 @@ export function TimelinePage() {
                     )}
                 </div>
 
-                {/* CURRENT ACTIVE PHASE SPOTLIGHT BANNER */}
-                {currentPhase && countdown && (
-                    <div className="bg-stark-black text-pure-white border-4 border-electric-blue p-6 sm:p-8 shadow-[6px_6px_0px_0px_rgba(0,53,213,1)] mb-10 relative overflow-hidden">
+                {/* Reserve the spotlight footprint while live timeline data hydrates. */}
+                <div className="min-h-[320px] mb-10">
+                {loading ? (
+                    <div aria-hidden="true" className="min-h-[320px] border-4 border-electric-blue bg-stark-black/10 animate-pulse" />
+                ) : !currentPhase && activeHackathonMilestones.length > 0 ? (
+                    <div className="min-h-[320px] flex flex-col justify-center bg-stark-black text-pure-white border-4 border-electric-blue p-6 sm:p-8 shadow-[6px_6px_0px_0px_rgba(0,53,213,1)]" role="status">
+                        <p className="text-xs font-black uppercase tracking-wider text-electric-blue mb-2">Event timeline complete</p>
+                        <h2 className="text-2xl sm:text-3xl font-black uppercase tracking-tight">All scheduled milestones have ended</h2>
+                    </div>
+                ) : currentPhase && countdown ? (
+                    <div className="min-h-[320px] flex flex-col justify-center bg-stark-black text-pure-white border-4 border-electric-blue p-6 sm:p-8 shadow-[6px_6px_0px_0px_rgba(0,53,213,1)] relative overflow-hidden">
                         <div className="relative z-10">
                             <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
                                 <div className="flex items-center gap-2">
@@ -526,7 +532,8 @@ export function TimelinePage() {
                             </div>
                         </div>
                     </div>
-                )}
+                ) : <div className="min-h-[320px]" />}
+                </div>
 
                 {/* Status Filter Chips */}
                 <div className="flex flex-wrap items-center justify-between gap-4 mb-8 pb-4 border-b-2 border-stark-black">

@@ -24,6 +24,10 @@ interface Squad {
   hackathonId: string;
   hackathonName?: string;
   description?: string;
+  repositoryUrl?: string;
+  demoUrl?: string;
+  githubLink?: string;
+  demoLink?: string;
   leaderId: string;
   members?: { id: string; name: string }[];
   memberIds?: string[];
@@ -31,9 +35,23 @@ interface Squad {
   updatedAt?: string;
   problemStatementId?: string;
   problemStatement?: { title?: string; description?: string };
-  project?: { name?: string; description?: string; progress?: number; status?: string };
+  project?: {
+    name?: string;
+    description?: string;
+    shortDescription?: string;
+    githubUrl?: string;
+    liveDemoUrl?: string;
+    progress?: number;
+    status?: string;
+  };
   milestones?: { id?: string; title: string; status?: string; dueDate?: string }[];
-  submission?: { status: string; projectTitle?: string };
+  submission?: {
+    status: string;
+    projectTitle?: string;
+    description?: string;
+    githubUrl?: string;
+    liveDemoUrl?: string;
+  };
   currentMilestone?: string;
 }
 interface Guidance {
@@ -77,6 +95,17 @@ const tabs = [
   "Communications",
   "Notifications",
 ];
+const milestonesForTeam = (team: Squad) =>
+  team.milestones?.length ? team.milestones : team.tasks || [];
+const safeSubmissionUrl = (value?: string) => {
+  if (!value) return undefined;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && !url.username && !url.password ? url.toString() : undefined;
+  } catch {
+    return undefined;
+  }
+};
 
 export function MentorPortal() {
   const [tab, setTab] = useState("Overview"),
@@ -91,47 +120,8 @@ export function MentorPortal() {
       const response = await axios.get<Dashboard>(`${API_BASE}/mentor/dashboard`, getAuthHeaders());
       setData(response.data);
     } catch (e: any) {
-      // Resilient fallback: assemble dashboard from available live endpoints
-      try {
-        const [teamRes, reqRes, hackRes] = await Promise.allSettled([
-          axios.get(`${API_BASE}/teams`, getAuthHeaders()),
-          axios.get(`${API_BASE}/mentor/requests/all`, getAuthHeaders()),
-          axios.get(`${API_BASE}/hackathons`, getAuthHeaders())
-        ]);
-        const rawTeams = teamRes.status === 'fulfilled' && Array.isArray(teamRes.value.data) ? teamRes.value.data : [];
-        const rawRequests = reqRes.status === 'fulfilled' && Array.isArray(reqRes.value.data) ? reqRes.value.data : [];
-        const rawHacks = hackRes.status === 'fulfilled' && Array.isArray(hackRes.value.data) ? hackRes.value.data : [];
-        const hackMap = new Map(rawHacks.map((h: any) => [h.id, h.name || h.title]));
-
-        setData({
-          teams: rawTeams.map((t: any) => ({
-            id: t.id,
-            name: t.name,
-            hackathonId: t.hackathonId,
-            description: t.description || '',
-            status: t.status || 'forming',
-            memberIds: t.memberIds || [],
-            members: [],
-            hackathon: { id: t.hackathonId, name: hackMap.get(t.hackathonId) || t.hackathonId },
-            tasks: [],
-            submission: null
-          })),
-          requests: rawRequests,
-          sessions: [],
-          assignments: [],
-          notifications: [],
-          metrics: {
-            assignedSquads: rawTeams.length,
-            pendingRequests: rawRequests.filter((r: any) => r.status === 'pending').length,
-            openRequests: rawRequests.filter((r: any) => ['pending', 'accepted'].includes(r.status)).length,
-            resolvedRequests: rawRequests.filter((r: any) => r.status === 'resolved').length,
-            unreadNotifications: 0
-          }
-        });
-      } catch (fallbackErr) {
-        setError(apiError(e));
-        setData(null);
-      }
+      setError(apiError(e));
+      setData(null);
     } finally {
       setLoading(false);
     }
@@ -182,7 +172,7 @@ export function MentorPortal() {
                     [
                       "Upcoming milestones",
                       data.teams
-                        .flatMap((t) => t.milestones || t.tasks || [])
+                        .flatMap(milestonesForTeam)
                         .filter(
                           (m) =>
                             m.dueDate &&
@@ -190,7 +180,7 @@ export function MentorPortal() {
                             m.status !== "completed",
                         ).length,
                     ],
-                    ["Unread messages", data.metrics?.unreadMessages ?? "Not available"],
+                    ["Unread notifications", data.metrics?.unreadNotifications ?? "Not available"],
                   ]}
                 />
                 <section className={panel}>
@@ -311,7 +301,7 @@ export function MentorPortal() {
             )}
             {tab === "Milestones" && (
               <div className="space-y-5">
-                {data.teams.flatMap((t) => t.milestones || t.tasks || []).length === 0 &&
+                {data.teams.flatMap(milestonesForTeam).length === 0 &&
                 data.sessions.length === 0 ? (
                   <Empty>
                     No milestones or mentor sessions scheduled for your assigned squads.
@@ -319,7 +309,7 @@ export function MentorPortal() {
                 ) : (
                   <>
                     {data.teams.map((t) =>
-                      (t.milestones || t.tasks)?.map((m, i) => (
+                      milestonesForTeam(t).map((m, i) => (
                         <article className={panel} key={`${t.id}-${m.id || i}`}>
                           <h3 className="font-bold">{m.title}</h3>
                           <p>
@@ -386,6 +376,37 @@ function SquadDetails({
   useEffect(() => {
     void load();
   }, [team.id]);
+  const submissionOverview = team.submission?.description?.trim();
+  const projectContext = team.project?.description?.trim();
+  const projectShortContext = team.project?.shortDescription?.trim();
+  const teamContext = team.description?.trim();
+  const overview = submissionOverview
+    ? { label: "Submission overview", text: submissionOverview }
+    : projectContext
+      ? {
+          label: "Project context",
+          text: projectContext,
+          note: "From the linked project; this was not included in the latest submission.",
+        }
+      : projectShortContext
+        ? {
+            label: "Project context",
+            text: projectShortContext,
+            note: "From the linked project; this was not included in the latest submission.",
+          }
+        : teamContext
+          ? { label: "Team description", text: teamContext }
+          : null;
+  const repositoryUrl =
+    safeSubmissionUrl(team.submission?.githubUrl) ||
+    safeSubmissionUrl(team.project?.githubUrl) ||
+    safeSubmissionUrl(team.repositoryUrl) ||
+    safeSubmissionUrl(team.githubLink);
+  const liveDemoUrl =
+    safeSubmissionUrl(team.submission?.liveDemoUrl) ||
+    safeSubmissionUrl(team.project?.liveDemoUrl) ||
+    safeSubmissionUrl(team.demoUrl) ||
+    safeSubmissionUrl(team.demoLink);
   return (
     <div className="space-y-5">
       <button className={action} onClick={back}>
@@ -393,9 +414,26 @@ function SquadDetails({
       </button>
       <article className={panel}>
         <h3 className="font-black text-2xl">{team.name}</h3>
-        <p className="mt-2">
-          {team.project?.description || team.description || "No project overview recorded."}
-        </p>
+        {(team.submission?.projectTitle || team.project?.name) && (
+          <h4 className="mt-2 font-bold">
+            {team.submission?.projectTitle ? "Latest submission" : "Project"}: {team.submission?.projectTitle || team.project?.name}
+          </h4>
+        )}
+        {overview ? (
+          <div className="mt-3">
+            <h5 className="font-bold">{overview.label}</h5>
+            <p className="mt-1">{overview.text}</p>
+            {"note" in overview && <p className="mt-1 text-sm text-gray-600">{overview.note}</p>}
+          </div>
+        ) : (
+          <p className="mt-3" role="status">No project overview was supplied in the project or submission records.</p>
+        )}
+        {(repositoryUrl || liveDemoUrl) && (
+          <div className="mt-3 flex flex-wrap gap-4">
+            {repositoryUrl && <SafeLink url={repositoryUrl}>Project repository</SafeLink>}
+            {liveDemoUrl && <SafeLink url={liveDemoUrl}>Live demo</SafeLink>}
+          </div>
+        )}
         <dl className="grid sm:grid-cols-2 gap-4 mt-5">
           <div>
             <dt className="font-bold">Selected problem</dt>

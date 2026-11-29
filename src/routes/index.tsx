@@ -2,6 +2,7 @@ import { createFileRoute, Link } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import axios from "axios";
 import { useAppStore } from "../lib/store";
+import { getRegistrationWindowState } from "../lib/registrationWindow";
 
 export const Route = createFileRoute("/")({
   component: Page14,
@@ -13,16 +14,91 @@ export const Route = createFileRoute("/")({
   }),
 });
 
+async function getWithColdStartRetry<T>(url: string, signal: AbortSignal) {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (signal.aborted) throw new DOMException("Request aborted", "AbortError");
+    try {
+      return await axios.get<T>(url, { signal, timeout: 15000 });
+    } catch (error: any) {
+      lastError = error;
+      if (signal.aborted || error?.code === "ERR_CANCELED") throw error;
+      const status = error?.response?.status;
+      const retryable = status == null || status === 429 || status === 502 || status === 503 || status === 504;
+      if (!retryable || attempt === 2) break;
+      await new Promise(resolve => setTimeout(resolve, 700 * (2 ** attempt)));
+    }
+  }
+  throw lastError;
+}
+
+const HOME_CACHE_KEY = "codesrijan_home_cache_v1";
+const HOME_CACHE_TTL_MS = 1000 * 60 * 60 * 24;
+
+interface HomeCachePayload {
+  stats?: {
+    hackersCount: number;
+    projectsCount: number;
+    registrationsCount: number;
+    collegesCount: number;
+  };
+  featuredEvent?: any;
+  problems?: any[];
+  cachedAt: number;
+}
+
+function readHomeCache(): HomeCachePayload | null {
+  try {
+    if (typeof localStorage === "undefined") return null;
+    const raw = localStorage.getItem(HOME_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as HomeCachePayload;
+    if (!parsed || typeof parsed.cachedAt !== "number" || Date.now() - parsed.cachedAt > HOME_CACHE_TTL_MS) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeHomeCache(patch: Partial<HomeCachePayload>) {
+  try {
+    if (typeof localStorage === "undefined") return;
+    const existing = readHomeCache() || { cachedAt: Date.now() };
+    localStorage.setItem(HOME_CACHE_KEY, JSON.stringify({ ...existing, ...patch, cachedAt: Date.now() }));
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
+
+function pickFallbackHackathon(list: any[]): any | null {
+  const candidates = (Array.isArray(list) ? list : []).filter(
+    (event) => event && !event.isArchived && !event.isTest && !["draft", "cancelled", "canceled", "archived"].includes(String(event.status || "").toLowerCase())
+  );
+  if (candidates.length === 0) return null;
+  const open = candidates.find((event) => getRegistrationWindowState(event) === "open");
+  if (open) return open;
+  const upcoming = candidates.find((event) => getRegistrationWindowState(event) === "not_started");
+  if (upcoming) return upcoming;
+  return candidates.sort((a, b) => new Date(b.startDate || 0).getTime() - new Date(a.startDate || 0).getTime())[0];
+}
+
 function Page14() {
   const { currentUser } = useAppStore();
   const [stats, setStats] = useState({
-    hackersCount: 4000,
-    projectsCount: 630,
-    registrationsCount: 11500,
-    collegesCount: 600,
-    activeHackathon: null as any
+    hackersCount: null as number | null,
+    projectsCount: null as number | null,
+    registrationsCount: null as number | null,
+    collegesCount: null as number | null,
   });
 
+  const [statsError, setStatsError] = useState(false);
+  const [statsRefresh, setStatsRefresh] = useState(0);
+  const [eventError, setEventError] = useState(false);
+  const [eventRefresh, setEventRefresh] = useState(0);
+  const [eventSlow, setEventSlow] = useState(false);
+  const [featuredEvent, setFeaturedEvent] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [timeLeft, setTimeLeft] = useState("Loading...");
   const [problems, setProblems] = useState<any[]>([]);
@@ -30,52 +106,152 @@ function Page14() {
   const BASE = API_URL.endsWith('/api') ? API_URL : `${API_URL}/api`;
 
   useEffect(() => {
-    // 1. Fetch Global Numbers
-    axios.get(`${BASE}/public/stats`)
-      .then(res => {
-        if (res.data) setStats(prev => ({ ...prev, ...res.data }));
-      }).catch(err => console.log('Telemetry fetch failed.'));
-
-    // 2. Fetch Active CodeSrijan Event
-    axios.get(`${BASE}/hackathons/active`)
-      .then(res => {
-        if (res.data) {
-          setStats(prev => ({ ...prev, activeHackathon: res.data }));
-          axios.get(`${BASE}/hackathons/${res.data.id}/problems`)
-            .then(pr => setProblems((pr.data || []).slice(0, 3))) // Show top 3 natively
-            .catch(() => null);
-        }
-        setLoading(false);
-      })
-      .catch(err => {
-        console.error("Public API failed to return live event.");
-        setLoading(false);
-      });
-  }, [API_URL]);
+    const cached = readHomeCache();
+    if (!cached) return;
+    if (cached.stats) setStats(cached.stats);
+    if (cached.featuredEvent) {
+      setFeaturedEvent(cached.featuredEvent);
+      setLoading(false);
+    }
+    if (Array.isArray(cached.problems) && cached.problems.length > 0) {
+      setProblems(cached.problems);
+    }
+  }, []);
 
   useEffect(() => {
-    let timer: NodeJS.Timeout;
-    if (stats.activeHackathon && stats.activeHackathon.registrationEnd) {
-      timer = setInterval(() => {
-        const end = new Date(stats.activeHackathon.registrationEnd).getTime();
-        const now = new Date().getTime();
-        const dis = end - now;
-
-        if (dis < 0) {
-          setTimeLeft("ACCESS CONCLUDED");
-        } else {
-          const d = Math.floor(dis / (1000 * 60 * 60 * 24));
-          const h = Math.floor((dis % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60));
-          const m = Math.floor((dis % (1000 * 60 * 60)) / (1000 * 60));
-          const s = Math.floor((dis % (1000 * 60)) / 1000);
-          setTimeLeft(`${d}d ${h.toString().padStart(2, '0')}:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`);
+    const controller = new AbortController();
+    const loadStats = async () => {
+      try {
+        const { data } = await getWithColdStartRetry<any>(`${BASE}/public/stats`, controller.signal);
+        const counts = {
+          hackersCount: data?.hackersCount,
+          projectsCount: data?.projectsCount,
+          registrationsCount: data?.registrationsCount,
+          collegesCount: data?.collegesCount,
+        };
+        if (!Object.values(counts).every(value => Number.isSafeInteger(value) && value >= 0)) {
+          throw new Error("Invalid public statistics response");
         }
-      }, 1000);
-    } else {
-      setTimeLeft("--:--:--");
+        if (!controller.signal.aborted) {
+          setStats(prev => ({ ...prev, ...counts }));
+          setStatsError(false);
+          writeHomeCache({ stats: counts });
+          const statsEvent = data?.featuredRegistrationEvent || data?.activeHackathon;
+          if (statsEvent) {
+            setFeaturedEvent((prev: any) => prev || statsEvent);
+          }
+        }
+      } catch {
+        if (!controller.signal.aborted) setStatsError(true);
+      }
+    };
+    void loadStats();
+    const interval = setInterval(() => void loadStats(), 60000);
+    return () => {
+      controller.abort();
+      clearInterval(interval);
+    };
+  }, [BASE, statsRefresh]);
+
+  const formatCount = (value: number | null) =>
+    value === null ? (statsError ? "—" : "…") : value.toLocaleString();
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const wakeNotice = setTimeout(() => setEventSlow(true), 3500);
+    setLoading(prev => prev && !featuredEvent);
+    setEventError(false);
+    setEventSlow(false);
+
+    const resolveEvent = async () => {
+      try {
+        const res = await getWithColdStartRetry<any>(`${BASE}/hackathons/featured`, controller.signal);
+        if (res.data) return res.data;
+      } catch (error: any) {
+        if (controller.signal.aborted) throw error;
+        if (error?.response?.status !== 404) throw error;
+      }
+      const listRes = await getWithColdStartRetry<any[]>(`${BASE}/hackathons`, controller.signal);
+      return pickFallbackHackathon(listRes.data);
+    };
+
+    resolveEvent()
+      .then(async resolvedEvent => {
+        if (controller.signal.aborted) return;
+        if (resolvedEvent) {
+          setFeaturedEvent(resolvedEvent);
+          writeHomeCache({ featuredEvent: resolvedEvent });
+          try {
+            const pr = await getWithColdStartRetry<any>(`${BASE}/hackathons/${resolvedEvent.id}/problems`, controller.signal);
+            if (!controller.signal.aborted) {
+              const topProblems = (pr.data || []).slice(0, 3);
+              setProblems(topProblems);
+              writeHomeCache({ problems: topProblems });
+            }
+          } catch {
+            // The event countdown remains available when optional problem previews are unavailable.
+          }
+        } else {
+          setFeaturedEvent(null);
+        }
+      })
+      .catch((error: any) => {
+        if (controller.signal.aborted) return;
+        if (error?.response?.status === 404) setFeaturedEvent(null);
+        else setEventError(true);
+      })
+      .finally(() => {
+        clearTimeout(wakeNotice);
+        if (!controller.signal.aborted) setLoading(false);
+      });
+    return () => {
+      clearTimeout(wakeNotice);
+      controller.abort();
+    };
+  }, [BASE, eventRefresh]);
+
+  useEffect(() => {
+    if (eventError && !featuredEvent) setTimeLeft("SERVER WAKING UP");
+  }, [eventError, featuredEvent]);
+
+  useEffect(() => {
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const registrationState = featuredEvent?.registrationWindowState || (featuredEvent ? getRegistrationWindowState(featuredEvent) : undefined);
+    const isAcceptingRegistrations = registrationState === 'open';
+    const isUpcomingRegistration = registrationState === 'not_started';
+    const eventEndMs = featuredEvent?.endDate ? new Date(featuredEvent.endDate).getTime() : NaN;
+    const countdownTarget = isAcceptingRegistrations
+      ? (featuredEvent?.registrationCutoff || featuredEvent?.registrationEnd)
+      : isUpcomingRegistration
+        ? featuredEvent?.registrationStart
+        : (Number.isFinite(eventEndMs) && eventEndMs > Date.now() ? featuredEvent.endDate : null);
+
+    const updateCountdown = () => {
+      if (!countdownTarget) {
+        setTimeLeft(featuredEvent ? "EVENT CONCLUDED" : "--:--:--");
+        return;
+      }
+      const end = new Date(countdownTarget).getTime();
+      const dis = end - Date.now();
+      if (dis < 0) {
+        setTimeLeft("ACCESS CONCLUDED");
+      } else {
+        const d = Math.floor(dis / (1000 * 60 * 60 * 24));
+        const h = Math.floor((dis % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60));
+        const m = Math.floor((dis % (1000 * 60 * 60)) / (1000 * 60));
+        const s = Math.floor((dis % (1000 * 60)) / 1000);
+        setTimeLeft(`${d}d ${h.toString().padStart(2, '0')}:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`);
+      }
+    };
+
+    updateCountdown();
+    if (countdownTarget) {
+      timer = setInterval(updateCountdown, 1000);
     }
-    return () => clearInterval(timer);
-  }, [stats.activeHackathon]);
+    return () => {
+      if (timer) clearInterval(timer);
+    };
+  }, [featuredEvent]);
 
   return (
     <div className="min-h-screen bg-background text-on-background">
@@ -112,7 +288,9 @@ function Page14() {
               <div className="flex justify-between items-start border-b-2 border-stark-black pb-4 mb-4">
                 <div>
                   <p className="font-label-bold text-label-bold text-on-surface-variant">
-                    {stats.activeHackathon ? 'Registration Ends' : 'Next Event In'}
+                    {featuredEvent?.registrationWindowState === 'open'
+                      ? 'Registration Closes In'
+                      : featuredEvent?.registrationWindowState === 'not_started' ? 'Registration Opens In' : 'Next Event In'}
                   </p>
                   <h3 className="font-headline-lg text-headline-lg text-deep-navy">
                     {loading ? "SEARCHING..." : timeLeft}
@@ -125,10 +303,16 @@ function Page14() {
               </div>
               <div className="mt-4 pt-4 border-t-2 border-stark-black flex justify-between items-center">
                 <span className="font-label-bold text-label-bold bg-secondary-fixed text-on-secondary-fixed px-3 py-1 rounded-full">
-                  #{ (stats.activeHackathon?.category || stats.activeHackathon?.slug || stats.activeHackathon?.theme || 'General Innovation').replace(/^#/, '') }
+                  #{ (featuredEvent?.category || featuredEvent?.slug || featuredEvent?.theme || 'General Innovation').replace(/^#/, '') }
                 </span>
-                <span className="font-label-bold text-label-bold text-stark-black">{stats.activeHackathon?.venue || 'Online & Offline'}</span>
+                <span className="font-label-bold text-label-bold text-stark-black">{featuredEvent?.venue || 'Online & Offline'}</span>
               </div>
+              {(eventError || eventSlow) && (
+                <p role="status" className="mt-3 border-t-2 border-black pt-3 text-sm font-mono">
+                  {loading ? "Event service is waking up. Retrying automatically." : "Event details are unavailable right now."}
+                  <button type="button" onClick={() => setEventRefresh(value => value + 1)} className="ml-2 underline font-bold">Retry now</button>
+                </p>
+              )}
             </div>
           </div>
         </div>
@@ -143,29 +327,33 @@ function Page14() {
       <section className="py-section-gap bg-surface-container px-gutter">
         <div className="max-w-[1200px] mx-auto">
           <h2 className="font-headline-xl text-headline-xl text-center text-stark-black mb-12 uppercase">The Impact</h2>
+          <p role="status" className="text-center font-mono text-sm mb-6">
+            {statsError ? "Live counts are unavailable. Previously loaded counts may be out of date." : "Live platform counts · refreshed every minute"}
+            {statsError && <button type="button" onClick={() => setStatsRefresh(value => value + 1)} className="ml-2 underline font-bold">Retry</button>}
+          </p>
           <div className="grid grid-cols-2 md:grid-cols-4 gap-6">
             {/*Stat 1*/}
             <div className="bg-pure-white p-6 brutal-border brutal-shadow text-center hover:-translate-y-2 transition-transform duration-300">
               <span className="material-symbols-outlined text-4xl text-electric-blue mb-4 block" style={{ fontVariationSettings: "'FILL' 1" }}>groups</span>
-              <h3 className="font-display-lg text-display-lg text-stark-black leading-none mb-2">{loading ? "..." : `${stats.hackersCount}+`}</h3>
+              <h3 className="font-display-lg text-display-lg text-stark-black leading-none mb-2">{formatCount(stats.hackersCount)}</h3>
               <p className="font-label-bold text-label-bold text-on-surface-variant uppercase">Hackers</p>
             </div>
             {/*Stat 2*/}
             <div className="bg-pure-white p-6 brutal-border brutal-shadow text-center hover:-translate-y-2 transition-transform duration-300">
               <span className="material-symbols-outlined text-4xl text-electric-blue mb-4 block" style={{ fontVariationSettings: "'FILL' 1" }}>rocket_launch</span>
-              <h3 className="font-display-lg text-display-lg text-stark-black leading-none mb-2">{loading ? "..." : `${stats.projectsCount}+`}</h3>
+              <h3 className="font-display-lg text-display-lg text-stark-black leading-none mb-2">{formatCount(stats.projectsCount)}</h3>
               <p className="font-label-bold text-label-bold text-on-surface-variant uppercase">Projects</p>
             </div>
             {/*Stat 3*/}
             <div className="bg-pure-white p-6 brutal-border brutal-shadow text-center hover:-translate-y-2 transition-transform duration-300">
               <span className="material-symbols-outlined text-4xl text-electric-blue mb-4 block" style={{ fontVariationSettings: "'FILL' 1" }}>assignment</span>
-              <h3 className="font-display-lg text-display-lg text-stark-black leading-none mb-2">{loading ? "..." : `${stats.registrationsCount}`}</h3>
+              <h3 className="font-display-lg text-display-lg text-stark-black leading-none mb-2">{formatCount(stats.registrationsCount)}</h3>
               <p className="font-label-bold text-label-bold text-on-surface-variant uppercase">Registrations</p>
             </div>
             {/*Stat 4*/}
             <div className="bg-pure-white p-6 brutal-border brutal-shadow text-center hover:-translate-y-2 transition-transform duration-300">
               <span className="material-symbols-outlined text-4xl text-electric-blue mb-4 block" style={{ fontVariationSettings: "'FILL' 1" }}>school</span>
-              <h3 className="font-display-lg text-display-lg text-stark-black leading-none mb-2">{loading ? "..." : `${stats.collegesCount}+`}</h3>
+              <h3 className="font-display-lg text-display-lg text-stark-black leading-none mb-2">{formatCount(stats.collegesCount)}</h3>
               <p className="font-label-bold text-label-bold text-on-surface-variant uppercase">Colleges</p>
             </div>
           </div>

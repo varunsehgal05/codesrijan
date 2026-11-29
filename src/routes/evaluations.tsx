@@ -1,12 +1,21 @@
-import { createFileRoute, Navigate, Link } from "@tanstack/react-router";
-import { useEffect, useState } from "react";
+import { createFileRoute, Link } from "@tanstack/react-router";
+import { useEffect, useRef, useState } from "react";
 import { useAppStore } from "../lib/store";
+import { roleHome } from "../lib/role-home";
 
 export const Route = createFileRoute("/evaluations")({ component: EvaluationRedirect });
 
 function EvaluationRedirect() {
   const { currentUser, isLoaded } = useAppStore();
   const [waitedTooLong, setWaitedTooLong] = useState(false);
+  const didRedirect = useRef(false);
+  const destination = !currentUser
+    ? "/login"
+    : currentUser.role === "admin"
+      ? "/admin/evaluations"
+      : currentUser.role === "judge"
+        ? "/judge-command-center"
+        : roleHome(currentUser.role);
 
   useEffect(() => {
     if (!isLoaded) {
@@ -14,7 +23,14 @@ function EvaluationRedirect() {
       return () => clearTimeout(timer);
     }
     setWaitedTooLong(false);
+    return undefined;
   }, [isLoaded]);
+
+  useEffect(() => {
+    if (!isLoaded || didRedirect.current) return;
+    didRedirect.current = true;
+    window.location.replace(destination);
+  }, [destination, isLoaded]);
 
   if (!isLoaded) {
     return (
@@ -49,10 +65,5 @@ function EvaluationRedirect() {
     );
   }
 
-  return (
-    <Navigate
-      to={currentUser?.role === "admin" ? "/admin/evaluations" : "/judge-command-center"}
-      replace
-    />
-  );
+  return <p role="status" className="p-8">Opening your evaluation workspace…</p>;
 }

@@ -2,6 +2,7 @@ import { User, Team, ProblemStatement, Hackathon, Registration, Submission, Eval
 import { Announcement, SupportTicket } from '../models/secondary.js';
 import { resolveOptionalUser } from '../middleware/auth.js';
 import { detectProhibitedContent, handleContentModerationIncident } from './moderation.js';
+import { areProblemStatementsReleased } from './problemRelease.js';
 
 /**
  * Valid allowed internal route paths for SrijanBot navigation actions.
@@ -155,6 +156,17 @@ export async function getPlatformContext(req) {
     }
 
     const activeHackathon = hackathons.find(h => h.status === 'active') || hackathons[0] || null;
+    const safeHackathons = role === 'admin' ? hackathons : hackathons.map((event) => {
+        const { problemStatements: embeddedProblems, ...publicEvent } = event;
+        if (!areProblemStatementsReleased(event)) return publicEvent;
+        return {
+            ...publicEvent,
+            problemStatements: Array.isArray(embeddedProblems)
+                ? embeddedProblems.filter(problem => problem?.isPublished === true && problem?.isLocked !== true)
+                : []
+        };
+    });
+    const safeActiveHackathon = safeHackathons.find(event => event.id === activeHackathon?.id) || null;
 
     // 2. Fetch user team if applicable (leader or member, prioritized by active hackathon)
     let team = null;
@@ -265,20 +277,27 @@ export async function getPlatformContext(req) {
         const wantsProblems = /problem|track|challenge|domain|theme|statement|judg/i.test(message) || !message;
 
         if (wantsProblems) {
-            const psQuery = {
-                isPublished: { $ne: false },
-                isLocked: { $ne: true }
-            };
-            if (activeHackathon?.id) {
+            let psQuery = { isPublished: true, isLocked: { $ne: true } };
+            if (role !== 'admin') {
+                if (activeHackathon?.id) {
+                    if (areProblemStatementsReleased(activeHackathon)) {
+                        psQuery.hackathonId = { $in: [activeHackathon.id, '', null] };
+                    } else {
+                        psQuery = null;
+                    }
+                } else {
+                    psQuery.hackathonId = { $in: ['', null] };
+                }
+            } else if (activeHackathon?.id) {
                 psQuery.hackathonId = activeHackathon.id;
             }
-            problemStatements = await ProblemStatement.find(psQuery)
+            problemStatements = psQuery ? await ProblemStatement.find(psQuery)
                 .select('id title domain difficulty description tags isPublished')
-                .lean();
+                .lean() : [];
 
-            if (problemStatements.length === 0 && activeHackathon?.problemStatements?.length > 0) {
+            if (problemStatements.length === 0 && activeHackathon?.problemStatements?.length > 0 && (role === 'admin' || areProblemStatementsReleased(activeHackathon))) {
                 problemStatements = activeHackathon.problemStatements
-                    .filter(ps => ps && ps.isPublished !== false && ps.isLocked !== true)
+                    .filter(ps => ps && (role === 'admin' || ps.isPublished === true) && ps.isLocked !== true)
                     .map(ps => ({
                         id: ps.id || ps._id,
                         title: ps.title || ps.name,
@@ -325,8 +344,8 @@ export async function getPlatformContext(req) {
         teamMemberCount,
         registration,
         submission,
-        hackathons,
-        activeHackathon,
+        hackathons: safeHackathons,
+        activeHackathon: safeActiveHackathon,
         problemStatements,
         tracks,
         systemSettings,

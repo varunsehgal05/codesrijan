@@ -2,6 +2,9 @@ import { createFileRoute, useNavigate, useParams, Link } from "@tanstack/react-r
 import { useEffect, useState, useMemo } from "react";
 import axios from "axios";
 import { useAppStore, resolveUserTeam } from "../lib/store";
+import { getRegistrationWindowState } from "../lib/registrationWindow";
+import { normalizeAcademicYear } from "../lib/academicYear";
+import { feeBasisLabel, formatHackathonFee, resolveHackathonPricing } from "../lib/hackathonPricing";
 import { toast } from "react-hot-toast";
 
 export const Route = createFileRoute("/hackathons/$id/register")({
@@ -11,7 +14,7 @@ export const Route = createFileRoute("/hackathons/$id/register")({
 function HackathonRegistrationPage() {
     const { id } = Route.useParams();
     const navigate = useNavigate();
-    const { currentUser, isLoaded, teams, registrations, refetchData } = useAppStore();
+    const { currentUser, isLoaded, teams, users, registrations, refetchData } = useAppStore();
 
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState("");
@@ -20,7 +23,7 @@ function HackathonRegistrationPage() {
     // Form Fields mapped to Registration Schema requirements
     const [college, setCollege] = useState((currentUser as any)?.college || "");
     const [branch, setBranch] = useState((currentUser as any)?.branch || "");
-    const [year, setYear] = useState((currentUser as any)?.year || "");
+    const [year, setYear] = useState(() => normalizeAcademicYear((currentUser as any)?.academicYear ?? (currentUser as any)?.year));
     const [type, setType] = useState<'team' | 'solo'>('team');
     const [hackathon, setHackathon] = useState<any>(null);
     const [statusLoading, setStatusLoading] = useState(true);
@@ -37,6 +40,7 @@ function HackathonRegistrationPage() {
     // Squad and Leadership Resolution
     const userTeam = useMemo(() => resolveUserTeam(teams, currentUser), [teams, currentUser]);
     const hasSquad = Boolean(userTeam);
+    const squadLeaderName = users.find(user => user.id === userTeam?.leaderId)?.name || 'Leader';
     const isSquadLeader = Boolean(
         userTeam && currentUser && (
             userTeam.leaderId === currentUser.id ||
@@ -69,12 +73,28 @@ function HackathonRegistrationPage() {
         }
     };
 
+    const fetchHackathonDetails = async () => {
+        setStatusLoading(true);
+        setError("");
+        try {
+            const res = await axios.get(`${API_URL}/hackathons/${id}`);
+            setHackathon(res.data);
+        } catch (err) {
+            console.error("Failed to fetch hackathon status:", err);
+            setHackathon(null);
+            setError("Failed to verify this hackathon. Retry before registering.");
+        } finally {
+            setStatusLoading(false);
+        }
+    };
+
     // Auto-fill registration details from currentUser profile
     useEffect(() => {
         if (currentUser) {
             if (!college && (currentUser as any)?.college) setCollege((currentUser as any).college);
             if (!branch && (currentUser as any)?.branch) setBranch((currentUser as any).branch);
-            if (!year && (currentUser as any)?.year) setYear((currentUser as any).year);
+            const profileYear = normalizeAcademicYear((currentUser as any)?.academicYear ?? (currentUser as any)?.year);
+            if (profileYear) setYear(previous => previous || profileYear);
         }
     }, [currentUser]);
 
@@ -88,29 +108,28 @@ function HackathonRegistrationPage() {
             toast("Only students can register to participate.");
             window.history.back();
         } else {
-            // Fetch hackathon details
-            axios.get(`${API_URL}/hackathons/${id}`)
-                .then(res => {
-                    setHackathon(res.data);
-                })
-                .catch(err => {
-                    console.error("Failed to fetch hackathon status:", err);
-                    setError("Failed to fetch hackathon status.");
-                })
-                .finally(() => setStatusLoading(false));
-
+            void fetchHackathonDetails();
             fetchMyReg();
         }
     }, [currentUser, isLoaded, navigate, id, API_URL]);
 
     const hackathonStatus = hackathon?.status?.toLowerCase().trim() || '';
-    const isClosed = hackathonStatus && hackathonStatus !== 'registration_open' && hackathonStatus !== 'active' && hackathonStatus !== 'upcoming' && id !== 'hack-demo-2';
-    const isPaid = hackathon?.entryType === 'paid' && (hackathon?.fee || 0) > 0;
+    const registrationWindowState = getRegistrationWindowState(hackathon);
+    const pricing = resolveHackathonPricing(hackathon);
+    const isPricingUnavailable = pricing.status === 'unavailable';
+    const isClosed = !hackathon || registrationWindowState !== 'open' || isPricingUnavailable;
+    const isPaid = pricing.status === 'paid';
     const hasStarted = (hackathon?.startDate && new Date(hackathon.startDate).getTime() <= Date.now()) || hackathonStatus === 'active' || hackathonStatus === 'ongoing' || hackathonStatus === 'live';
     const isPaymentPending = isPaid && (existingRegistration?.paymentStatus === 'pending_verification' || existingRegistration?.paymentStatus === 'under_review' || existingRegistration?.status === 'payment_under_review');
 
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
+        if (statusLoading || !hackathon || isClosed) {
+            setError(isPricingUnavailable
+                ? "The event's fee details could not be verified. Registration is paused until the organizer corrects its pricing."
+                : "Registration is unavailable until this event and its registration window are verified.");
+            return;
+        }
         setLoading(true);
         setError("");
 
@@ -302,7 +321,7 @@ function HackathonRegistrationPage() {
                                     <span className="material-symbols-outlined text-sm">shield</span> Enrolled With Squad
                                 </div>
                                 <p className="text-zinc-700 text-[11px] font-body-md font-bold">
-                                    You are enrolled as an operative in squad <strong>{userTeam?.name}</strong>. Only the Squad Leader ({userTeam?.leaderName || 'Leader'}) can manage withdrawal or refund requests.
+                                    You are enrolled as an operative in squad <strong>{userTeam?.name}</strong>. Only the Squad Leader ({squadLeaderName}) can manage withdrawal or refund requests.
                                 </p>
                             </div>
                         ) : isPaymentPending ? (
@@ -406,7 +425,7 @@ function HackathonRegistrationPage() {
                                 <div className="flex items-center gap-1.5 font-bold uppercase mb-1 text-amber-800 font-label-bold">
                                     <span className="material-symbols-outlined text-sm">payments</span> Paid Hackathon Notice
                                 </div>
-                                Entry fee: ₹{hackathon?.fee} ({hackathon?.feeBasis?.replace(/_/g, ' ')}). Registration will lock your squad roster and require payment receipt verification.
+                                Entry fee: {formatHackathonFee(pricing.amount, pricing.currency)} per {feeBasisLabel(pricing.feeBasis).toLowerCase()}. Registration will lock your squad roster and require payment receipt verification.
                             </div>
                         )}
 
@@ -416,7 +435,7 @@ function HackathonRegistrationPage() {
                                     <span className="material-symbols-outlined text-sm">lock</span> SQUAD LEADER AUTHORIZATION REQUIRED
                                 </div>
                                 <p className="text-xs text-rose-950 font-mono leading-relaxed">
-                                    You are enlisted in squad <strong>{userTeam?.name}</strong>. Only the designated Squad Leader ({userTeam?.leaderName || 'Leader'}) can enroll the squad into this event. Squad operatives cannot apply or join independently.
+                                    You are enlisted in squad <strong>{userTeam?.name}</strong>. Only the designated Squad Leader ({squadLeaderName}) can enroll the squad into this event. Squad operatives cannot apply or join independently.
                                 </p>
                             </div>
                         )}
@@ -435,10 +454,17 @@ function HackathonRegistrationPage() {
                         <form onSubmit={handleSubmit} className="space-y-4">
                             {statusLoading && <div className="text-electric-blue text-xs font-bold animate-pulse">Checking event status...</div>}
                             
-                            {isClosed && !statusLoading && (
+                            {!hackathon && !statusLoading && error && (
+                                <div className="bg-red-50 border-2 border-red-600 p-3 mb-4" role="alert">
+                                    <p className="text-xs text-red-950 font-bold mb-2">{error}</p>
+                                    <button type="button" onClick={() => void fetchHackathonDetails()} className="underline text-xs font-bold">Retry event check</button>
+                                </div>
+                            )}
+
+                            {hackathon && isClosed && !statusLoading && (
                                 <div className="bg-red-50 border-2 border-red-600 p-3 mb-4 shadow-[2px_2px_0px_0px_rgba(0,0,0,1)]">
-                                    <h3 className="text-red-700 font-label-bold uppercase text-xs mb-1">Registration Closed</h3>
-                                    <p className="text-xs text-red-950 font-body-md font-bold">Registration is currently closed for this event (Status: {hackathonStatus}).</p>
+                                    <h3 className="text-red-700 font-label-bold uppercase text-xs mb-1">{isPricingUnavailable ? 'Fee Details Unavailable' : 'Registration Closed'}</h3>
+                                    <p className="text-xs text-red-950 font-body-md font-bold">{isPricingUnavailable ? 'The event fee configuration is incomplete or inconsistent. No registration can be submitted until it is corrected.' : `Registration is unavailable for this event or outside its registration window (Status: ${hackathonStatus || 'unknown'}).`}</p>
                                 </div>
                             )}
 
@@ -453,7 +479,7 @@ function HackathonRegistrationPage() {
                                 </label>
                                 <input 
                                     type="text" 
-                                    disabled={!!isClosed || statusLoading || isSquadMemberOnly || Boolean(otherActiveRegistration)} 
+                                    disabled={isClosed || statusLoading || isSquadMemberOnly || Boolean(otherActiveRegistration)}
                                     required 
                                     placeholder="e.g. Stanford University / JUET"
                                     className="w-full bg-white border-2 border-stark-black p-3 text-stark-black text-xs font-code-snippet focus:border-electric-blue focus:ring-2 focus:ring-electric-blue focus:outline-none transition-transform disabled:opacity-50 disabled:cursor-not-allowed shadow-[2px_2px_0px_0px_rgba(0,0,0,1)]" 
@@ -467,7 +493,7 @@ function HackathonRegistrationPage() {
                                     <span className="material-symbols-outlined text-xs text-electric-blue">code</span> Branch Specialization
                                 </label>
                                 <select 
-                                    disabled={!!isClosed || statusLoading || isSquadMemberOnly || Boolean(otherActiveRegistration)} 
+                                    disabled={isClosed || statusLoading || isSquadMemberOnly || Boolean(otherActiveRegistration)}
                                     required 
                                     className="w-full bg-white border-2 border-stark-black p-3 text-stark-black text-xs font-code-snippet focus:border-electric-blue focus:ring-2 focus:ring-electric-blue focus:outline-none transition-transform disabled:opacity-50 disabled:cursor-not-allowed shadow-[2px_2px_0px_0px_rgba(0,0,0,1)]" 
                                     value={branch} 
@@ -490,7 +516,7 @@ function HackathonRegistrationPage() {
                                     <span className="material-symbols-outlined text-xs text-electric-blue">calendar_today</span> Academic Year
                                 </label>
                                 <select 
-                                    disabled={!!isClosed || statusLoading || isSquadMemberOnly || Boolean(otherActiveRegistration)} 
+                                    disabled={isClosed || statusLoading || isSquadMemberOnly || Boolean(otherActiveRegistration)}
                                     required 
                                     className="w-full bg-white border-2 border-stark-black p-3 text-stark-black text-xs font-code-snippet focus:border-electric-blue focus:ring-2 focus:ring-electric-blue focus:outline-none transition-transform disabled:opacity-50 disabled:cursor-not-allowed shadow-[2px_2px_0px_0px_rgba(0,0,0,1)]" 
                                     value={year} 
@@ -514,10 +540,10 @@ function HackathonRegistrationPage() {
 
                             <button
                                 type="submit"
-                                disabled={loading || !college || !branch || !year || !!isClosed || statusLoading || isSquadMemberOnly || Boolean(otherActiveRegistration)}
+                                disabled={loading || !college || !branch || !year || isClosed || statusLoading || isSquadMemberOnly || Boolean(otherActiveRegistration)}
                                 className="w-full bg-electric-blue text-pure-white font-label-bold uppercase tracking-wider py-4 px-4 text-xs sm:text-sm border-2 border-stark-black shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] hover:bg-black hover:text-white hover:-translate-y-0.5 hover:shadow-[6px_6px_0px_0px_rgba(0,0,0,1)] transition-all disabled:opacity-50 disabled:cursor-not-allowed mt-4 cursor-pointer"
                             >
-                                {loading ? 'Transmitting...' : isSquadMemberOnly ? '🔒 Leader Clearance Required' : otherActiveRegistration ? '⚠️ 1 Hackathon Limit Active' : (isClosed ? 'Registration Closed' : 'Confirm Enrollment')}
+                                {loading ? 'Transmitting...' : !hackathon ? 'Verify Event First' : isSquadMemberOnly ? '🔒 Leader Clearance Required' : otherActiveRegistration ? '⚠️ 1 Hackathon Limit Active' : (isClosed ? 'Registration Closed' : 'Confirm Enrollment')}
                             </button>
                         </form>
                     </div>
@@ -536,7 +562,7 @@ function HackathonRegistrationPage() {
                             {isPaid && (
                                 <div className="space-y-2 pt-2 border-t-2 border-zinc-200">
                                     <div className="bg-amber-100 p-2 text-[10px] font-mono text-amber-900 border border-amber-300">
-                                        💰 Paid Event (₹{hackathon?.fee || 0}): A refund ticket will be dispatched to the admin payment ledger.
+                                        💰 Paid Event ({pricing.status === 'paid' ? formatHackathonFee(pricing.amount, pricing.currency) : 'fee unavailable'}): A refund ticket will be dispatched to the admin payment ledger.
                                     </div>
                                     <input
                                         type="text"

@@ -11,7 +11,7 @@ export const Route = createFileRoute("/certificates")({
 export function CertificatesPage() {
     const { currentUser, users, teams, hackathons } = useAppStore();
     const [verifyId, setVerifyId] = useState("");
-    const [verificationResult, setVerificationResult] = useState<null | { valid: boolean; holder?: string; title?: string; issueDate?: string }>(null);
+    const [verificationResult, setVerificationResult] = useState<null | { valid: boolean; status?: string; recipientName?: string | null; certificateTitle?: string; eventName?: string | null; issuedAt?: string | Date | null }>(null);
     const [isEligible, setIsEligible] = useState(false);
     const [myCertificates, setMyCertificates] = useState<any[]>([]);
     const [certsLoading, setCertsLoading] = useState(false);
@@ -156,15 +156,14 @@ export function CertificatesPage() {
     const handleVerify = async () => {
         if (!verifyId.trim()) return;
         try {
-            const res = await axios.get(`${API_URL}/certificates/verify/${verifyId.trim()}`);
-            setVerificationResult({ 
-                valid: true, 
-                holder: res.data.userName,
-                title: res.data.metadata?.title || res.data.type?.toUpperCase() || 'Participation Certificate',
-                issueDate: res.data.issueDate ? new Date(res.data.issueDate).toLocaleDateString() : 'Verified'
-            });
+            const res = await axios.get(`${API_URL}/certificates/verify/${encodeURIComponent(verifyId.trim())}`);
+            setVerificationResult(res.data);
         } catch (err: any) {
-            setVerificationResult({ valid: false });
+            if (err.response?.status === 400 || err.response?.status === 404) {
+                setVerificationResult({ valid: false, status: 'invalid' });
+            } else {
+                setVerificationResult({ valid: false, status: 'error' });
+            }
         }
     };
 
@@ -278,6 +277,22 @@ export function CertificatesPage() {
                             </p>
                         </div>
                     </div>
+                </section>
+
+                <section aria-labelledby="certificate-verification-title" className="bg-pure-white p-6 sm:p-8 brutal-border shadow-[6px_6px_0px_0px_rgba(0,0,0,1)]">
+                    <h2 id="certificate-verification-title" className="font-display-lg text-xl uppercase text-stark-black">Verify a certificate</h2>
+                    <p className="mt-1 text-sm text-zinc-600">Enter the certificate ID or verification code printed on the certificate.</p>
+                    <form className="mt-4 flex flex-col sm:flex-row gap-3" onSubmit={(event) => { event.preventDefault(); void handleVerify(); }}>
+                        <label className="sr-only" htmlFor="certificate-verification-code">Certificate ID or verification code</label>
+                        <input id="certificate-verification-code" value={verifyId} onChange={(event) => setVerifyId(event.target.value)} autoComplete="off" className="min-w-0 flex-1 p-3 border-2 border-black font-mono text-sm" placeholder="Enter certificate ID or code" />
+                        <button type="submit" disabled={!verifyId.trim()} className="border-2 border-black bg-electric-blue px-5 py-3 text-sm font-bold uppercase text-white disabled:opacity-50">Verify</button>
+                    </form>
+                    {verificationResult && (
+                        <div role="status" aria-live="polite" className={`mt-4 border-2 border-black p-4 ${verificationResult.valid ? 'bg-emerald-50' : verificationResult.status === 'error' ? 'bg-amber-50' : 'bg-rose-50'}`}>
+                            <p className="font-bold uppercase">{verificationResult.valid ? 'Certificate verified' : verificationResult.status === 'revoked' ? 'Certificate revoked' : verificationResult.status === 'error' ? 'Verification unavailable' : 'Certificate not verified'}</p>
+                            {verificationResult.valid && <p className="mt-2 text-sm">{verificationResult.recipientName && <>Issued to <strong>{verificationResult.recipientName}</strong>. </>}{verificationResult.certificateTitle}{verificationResult.eventName ? ` · ${verificationResult.eventName}` : ''}{verificationResult.issuedAt ? ` · ${new Date(verificationResult.issuedAt).toLocaleDateString()}` : ''}</p>}
+                        </div>
+                    )}
                 </section>
 
                 {/* ADMIN EXCLUSIVE: UPLOAD & ISSUE CERTIFICATE DIRECTORATE */}

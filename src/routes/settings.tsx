@@ -1,7 +1,7 @@
 import { createFileRoute, useNavigate, Link } from "@tanstack/react-router";
 import { useAppStore } from "../lib/store";
 import axios from "axios";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { toast } from "react-hot-toast";
 
 export const Route = createFileRoute("/settings")({
@@ -14,11 +14,17 @@ export const Route = createFileRoute("/settings")({
 });
 
 function SettingsPage() {
-  const { currentUser, logout } = useAppStore();
+  const { currentUser, logout, isLoaded, authError, refetchData } = useAppStore();
   const navigate = useNavigate();
   const [loading, setLoading] = useState(false);
   const [resetLoading, setResetLoading] = useState(false);
+  const [retryingSession, setRetryingSession] = useState(false);
   const [isRevokeModalOpen, setIsRevokeModalOpen] = useState(false);
+  const [clientReady, setClientReady] = useState(false);
+  const hasSessionToken = typeof window !== "undefined"
+    && Boolean(localStorage.getItem("codesrijan_auth_token")?.trim());
+
+  useEffect(() => setClientReady(true), []);
 
   // Notification Preferences State (Persisted in localStorage)
   const [notifications, setNotifications] = useState(() => {
@@ -37,7 +43,39 @@ function SettingsPage() {
 
   const API_URL = (import.meta.env.VITE_API_URL ? (import.meta.env.VITE_API_URL.endsWith('/api') ? import.meta.env.VITE_API_URL : import.meta.env.VITE_API_URL + '/api') : 'https://codesrijan-api-6tfr.onrender.com/api');
 
+  if (!clientReady || !isLoaded || (!currentUser && hasSessionToken && !authError)) {
+    return (
+      <main className="min-h-[60vh] flex items-center justify-center p-8">
+        <div role="status" className="bg-pure-white p-8 brutal-border shadow-[8px_8px_0px_0px_rgba(0,0,0,1)] max-w-md w-full text-center font-code-snippet uppercase tracking-widest">
+          Verifying account access…
+        </div>
+      </main>
+    );
+  }
+
   if (!currentUser) {
+    if (authError || hasSessionToken) {
+      return (
+        <main className="min-h-[60vh] flex items-center justify-center p-8">
+          <section role="alert" className="bg-pure-white p-8 brutal-border shadow-[8px_8px_0px_0px_rgba(0,0,0,1)] max-w-md text-center">
+            <span className="material-symbols-outlined text-5xl text-error mb-4">cloud_off</span>
+            <h2 className="font-display-lg text-2xl uppercase text-stark-black">SERVICE UNAVAILABLE</h2>
+            <p className="font-code-snippet text-xs text-on-surface-variant mt-2">{authError}</p>
+            <button
+              type="button"
+              disabled={retryingSession}
+              onClick={async () => {
+                setRetryingSession(true);
+                try { await refetchData(); } finally { setRetryingSession(false); }
+              }}
+              className="mt-6 bg-electric-blue text-pure-white px-6 py-3 font-label-bold uppercase brutal-border disabled:opacity-60"
+            >
+              {retryingSession ? "RETRYING…" : "TRY AGAIN"}
+            </button>
+          </section>
+        </main>
+      );
+    }
     return (
       <div className="min-h-[60vh] flex flex-col items-center justify-center p-8 text-center">
         <div className="bg-pure-white p-8 brutal-border shadow-[8px_8px_0px_0px_rgba(0,0,0,1)] max-w-md">
@@ -202,10 +240,14 @@ function SettingsPage() {
               ].map(item => {
                 const isEnabled = (notifications as any)[item.key];
                 return (
-                  <div
+                  <button
                     key={item.key}
+                    type="button"
+                    role="switch"
+                    aria-checked={Boolean(isEnabled)}
+                    aria-label={`${item.label}: ${isEnabled ? 'on' : 'off'}`}
                     onClick={() => handleTogglePref(item.key as any)}
-                    className="p-3 bg-surface-container border-2 border-stark-black flex items-center justify-between gap-3 cursor-pointer hover:bg-zinc-100 transition-colors"
+                    className="w-full text-left p-3 bg-surface-container border-2 border-stark-black flex items-center justify-between gap-3 cursor-pointer hover:bg-zinc-100 transition-colors focus-visible:outline focus-visible:outline-4 focus-visible:outline-electric-blue"
                   >
                     <div>
                       <span className="font-bold uppercase text-stark-black block">{item.label}</span>
@@ -214,7 +256,7 @@ function SettingsPage() {
                     <span className={`material-symbols-outlined text-2xl transition-colors ${isEnabled ? 'text-emerald-600' : 'text-zinc-400'}`}>
                       {isEnabled ? 'toggle_on' : 'toggle_off'}
                     </span>
-                  </div>
+                  </button>
                 );
               })}
             </div>

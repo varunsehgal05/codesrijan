@@ -31,7 +31,7 @@ interface LeaderboardItem {
 }
 
 function LeaderboardPage() {
-  const { currentUser, hackathons, teams: storeTeams, users, isLoaded } = useAppStore();
+  const { currentUser, hackathons, users } = useAppStore();
   const [leaderboardItems, setLeaderboardItems] = useState<LeaderboardItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState("");
@@ -103,57 +103,16 @@ function LeaderboardPage() {
     fetchData();
   }, [selectedHackathonId]);
 
-  // Combined teams list: merges store teams with backend scores so all joined teams appear
   const displayedTeams = useMemo(() => {
-    const scoreMap = new Map<string, LeaderboardItem>();
-    leaderboardItems.forEach(item => scoreMap.set(item.id, item));
-
-    // Get candidate teams
-    let candidateTeams = Array.isArray(storeTeams) ? storeTeams : [];
-    if (selectedHackathonId !== "ALL") {
-      candidateTeams = candidateTeams.filter(t => 
-        t.hackathonId === selectedHackathonId || (t as any).lockedForHackathonId === selectedHackathonId
-      );
-    }
-
-    // Merge score data
-    const merged: LeaderboardItem[] = candidateTeams.map(t => {
-      const scored = scoreMap.get(t.id);
-      return {
-        id: t.id,
-        name: t.name,
-        hackathonId: t.hackathonId || (t as any).lockedForHackathonId || null,
-        status: t.status || 'forming',
-        memberIds: t.memberIds || [],
-        memberCount: (t.memberIds || []).length,
-        isSubmitted: !!t.isSubmitted,
-        bonusPoints: scored?.bonusPoints ?? (t.bonusPoints || 0),
-        penaltyPoints: scored?.penaltyPoints ?? (t.penaltyPoints || 0),
-        evalScore: scored?.evalScore ?? 0,
-        totalScore: scored?.totalScore ?? (t.points || 0),
-        isScored: scored?.isScored ?? false,
-        scores: scored?.scores || []
-      };
-    });
-
-    // Also include any scored teams from backend not in store
-    leaderboardItems.forEach(item => {
-      if (!merged.some(m => m.id === item.id)) {
-        if (selectedHackathonId === "ALL" || item.hackathonId === selectedHackathonId) {
-          merged.push(item);
-        }
-      }
-    });
-
-    // Sort descending by score, then members
-    merged.sort((a, b) => {
+    const rows = leaderboardItems.filter(item =>
+      selectedHackathonId === "ALL" || !selectedHackathonId || item.hackathonId === selectedHackathonId
+    );
+    return [...rows].sort((a, b) => {
       if (b.totalScore !== a.totalScore) return b.totalScore - a.totalScore;
       if (b.isScored !== a.isScored) return b.isScored ? 1 : -1;
       return (b.memberCount || 0) - (a.memberCount || 0);
     });
-
-    return merged;
-  }, [storeTeams, leaderboardItems, selectedHackathonId]);
+  }, [leaderboardItems, selectedHackathonId]);
 
   const filteredTeams = useMemo(() => {
     if (!searchQuery.trim()) return displayedTeams;
@@ -197,7 +156,7 @@ function LeaderboardPage() {
           <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
             <div className="flex items-center gap-2 text-xs font-label-bold uppercase tracking-widest text-on-surface-variant">
               <span className="material-symbols-outlined text-[18px] text-electric-blue">trophy</span>
-              <span>Select Hosted Hackathon / Hackathon:</span>
+              <span>Select Hosted Hackathon:</span>
             </div>
             
             {/* Squad Search Input */}

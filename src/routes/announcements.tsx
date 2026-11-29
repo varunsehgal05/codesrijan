@@ -17,20 +17,29 @@ export const Route = createFileRoute("/announcements")({
 function PublicAnnouncements() {
   const [announcements, setAnnouncements] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
+  const [reloadKey, setReloadKey] = useState(0);
   const [searchQuery, setSearchQuery] = useState("");
   const [filterType, setFilterType] = useState<"ALL" | "GLOBAL" | "ARENA" | "HIGH">("ALL");
 
   useEffect(() => {
-    axios.get(`${API_BASE}/announcements`)
+    const controller = new AbortController();
+    setLoading(true);
+    setLoadError(false);
+    axios.get(`${API_BASE}/announcements`, { signal: controller.signal, timeout: 20000 })
       .then(res => {
-        setAnnouncements(Array.isArray(res.data) ? res.data : []);
+        if (!Array.isArray(res.data)) throw new Error("Invalid announcements response");
+        setAnnouncements(res.data);
         setLoading(false);
       })
       .catch(err => {
+        if (controller.signal.aborted) return;
         console.error("Failed to load announcements matrix:", err);
+        setLoadError(true);
         setLoading(false);
       });
-  }, []);
+    return () => controller.abort();
+  }, [reloadKey]);
 
   const filteredAnnouncements = useMemo(() => {
     return announcements.filter(ann => {
@@ -56,10 +65,14 @@ function PublicAnnouncements() {
     });
   }, [announcements, filterType, searchQuery]);
 
-  const copyShareLink = (annId: string) => {
+  const copyShareLink = async (annId: string) => {
     const url = `${window.location.origin}/announcements#${annId}`;
-    navigator.clipboard.writeText(url);
-    toast.success("Broadcast anchor copied to clipboard!");
+    try {
+      await navigator.clipboard.writeText(url);
+      toast.success("Broadcast anchor copied to clipboard!");
+    } catch {
+      toast.error("Could not copy the broadcast link. Please try again.");
+    }
   };
 
   return (
@@ -76,8 +89,8 @@ function PublicAnnouncements() {
             RETURN TO PREVIOUS SECTOR
           </button>
           <div className="font-mono text-xs text-zinc-500 uppercase flex items-center gap-2">
-            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping"></span>
-            LIVE BROADCAST FREQUENCY: ACTIVE
+            <span className={`w-2 h-2 rounded-full ${loadError ? "bg-rose-500" : loading ? "bg-amber-500" : "bg-emerald-500"}`}></span>
+            BROADCASTS: {loadError ? "UNAVAILABLE" : loading ? "CONNECTING" : "CONNECTED"}
           </div>
         </div>
 
@@ -106,11 +119,11 @@ function PublicAnnouncements() {
             <div className="flex items-center gap-2 self-stretch md:self-auto shrink-0">
               <div className="bg-surface-container border-2 border-stark-black p-3 text-center flex-1 md:flex-initial">
                 <span className="text-[10px] font-mono uppercase text-zinc-500 block font-bold">DISPATCHES</span>
-                <span className="font-display-sm text-xl font-black text-stark-black">{announcements.length}</span>
+                <span className="font-display-sm text-xl font-black text-stark-black">{loading || loadError ? "—" : announcements.length}</span>
               </div>
               <div className="bg-surface-container border-2 border-stark-black p-3 text-center flex-1 md:flex-initial">
                 <span className="text-[10px] font-mono uppercase text-zinc-500 block font-bold">STATUS</span>
-                <span className="font-display-sm text-sm font-black text-emerald-600 uppercase">ONLINE</span>
+                <span className={`font-display-sm text-sm font-black uppercase ${loadError ? "text-rose-600" : loading ? "text-amber-600" : "text-emerald-600"}`}>{loadError ? "UNAVAILABLE" : loading ? "LOADING" : "ONLINE"}</span>
               </div>
             </div>
           </div>
@@ -124,6 +137,7 @@ function PublicAnnouncements() {
               </span>
               <input
                 type="text"
+                aria-label="Search announcements"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Search bulletins, keywords, target arenas..."
@@ -173,6 +187,12 @@ function PublicAnnouncements() {
             <div className="bg-pure-white p-16 border-4 border-stark-black shadow-[8px_8px_0px_0px_rgba(0,0,0,1)] text-center font-mono text-xs font-bold uppercase tracking-widest text-zinc-500">
               <span className="material-symbols-outlined text-4xl animate-spin text-electric-blue mb-3 block">sync</span>
               ESTABLISHING LINK TO COMMAND BROADCAST ARRAY...
+            </div>
+          ) : loadError ? (
+            <div role="alert" className="bg-pure-white p-8 border-4 border-stark-black text-center space-y-4">
+              <h2 className="font-headline-md uppercase">Announcements could not be loaded</h2>
+              <p className="font-mono text-sm">Check your connection and try again.</p>
+              <button onClick={() => setReloadKey(key => key + 1)} className="bg-electric-blue text-white px-4 py-2 border-2 border-stark-black font-bold cursor-pointer">Retry loading announcements</button>
             </div>
           ) : filteredAnnouncements.length === 0 ? (
             <div className="bg-pure-white p-16 border-4 border-stark-black shadow-[8px_8px_0px_0px_rgba(0,0,0,1)] text-center flex flex-col items-center justify-center space-y-4">

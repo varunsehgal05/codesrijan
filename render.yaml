@@ -22,6 +22,8 @@ services:
         sync: false
       - key: ADMIN_NOTIFICATION_EMAIL
         sync: false
+      - key: CERT_VERIFY_RATE_LIMIT_SECRET
+        sync: false
       - key: FRONTEND_URL
         sync: false
       - key: JWT_SECRET

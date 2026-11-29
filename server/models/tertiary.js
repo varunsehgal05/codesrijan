@@ -3,6 +3,8 @@ import mongoose from 'mongoose';
 // 25. Project Tasks
 const projectTaskSchema = new mongoose.Schema({
     id: { type: String, unique: true },
+    teamId: String,
+    hackathonId: String,
     projectId: String,
     title: String,
     description: String,

@@ -223,10 +223,20 @@ function RecruitmentMatrix() {
       setLoading(true);
       setErrorMsg("");
       const token = localStorage.getItem("codesrijan_auth_token");
-      await axios.post(`${API_URL}/teams/${currentUser.teamId}/invite`, { receiverId: userId }, {
+      const response = await axios.post(`${API_URL}/teams/${currentUser.teamId}/invite`, { receiverId: userId }, {
         headers: { Authorization: `Bearer ${token}` }
       });
-      toast("Invite dispatched to Operative.");
+      const inviteId = response.data?.id;
+      if (inviteId && navigator.clipboard?.writeText) {
+        try {
+          await navigator.clipboard.writeText(`${window.location.origin}/invite/${encodeURIComponent(inviteId)}`);
+          toast("Invitation dispatched and recipient-specific link copied.");
+        } catch {
+          toast("Invitation dispatched. The recipient can accept it from the Squad page.");
+        }
+      } else {
+        toast("Invitation dispatched. The recipient can accept it from the Squad page.");
+      }
     } catch (err: any) {
       setErrorMsg(err.response?.data?.message || err.message || "Failed to dispatch invite.");
     } finally {
@@ -355,14 +365,13 @@ function RecruitmentMatrix() {
   const getOperativeSlotting = (user: any) => {
     if (!user) return 'FULLSTACK';
     if (user.specialization) return user.specialization;
-    const email = (user.email || '').toLowerCase();
     const name = (user.name || '').toLowerCase();
-    if (email.includes('hacker1') || name.includes('hacker one') || email.includes('design')) return 'UI/UX DESIGN';
-    if (email.includes('hacker2') || name.includes('hacker two') || email.includes('front')) return 'FRONTEND';
-    if (email.includes('hacker3') || name.includes('hacker three') || email.includes('back')) return 'BACKEND';
-    if (email.includes('hacker4') || name.includes('hacker four') || email.includes('ai')) return 'AI / ML';
-    if (email.includes('hacker5') || name.includes('hacker five') || email.includes('sec')) return 'CYBERSECURITY';
-    if (email.includes('hacker6') || name.includes('hacker six') || email.includes('full')) return 'FULLSTACK';
+    if (name.includes('hacker one')) return 'UI/UX DESIGN';
+    if (name.includes('hacker two')) return 'FRONTEND';
+    if (name.includes('hacker three')) return 'BACKEND';
+    if (name.includes('hacker four')) return 'AI / ML';
+    if (name.includes('hacker five')) return 'CYBERSECURITY';
+    if (name.includes('hacker six')) return 'FULLSTACK';
     return 'FULLSTACK';
   };
 
@@ -457,7 +466,7 @@ function RecruitmentMatrix() {
                 type="text"
                 value={adminSearch}
                 onChange={e => setAdminSearch(e.target.value)}
-                placeholder="Search by squad name, ID, player name, or email..."
+                placeholder="Search by squad name, ID, or player name..."
                 className="w-full pl-11 pr-4 py-3 bg-surface-container border-2 border-stark-black font-code-snippet text-xs focus:outline-none focus:border-electric-blue focus:ring-2 focus:ring-electric-blue/20 uppercase"
               />
             </div>
@@ -660,9 +669,6 @@ function RecruitmentMatrix() {
                                         </span>
                                       )}
                                     </div>
-                                    <p className="font-mono text-[10px] text-zinc-500 truncate mt-0.5">
-                                      {member.email}
-                                    </p>
                                     <span className="font-mono text-[9px] text-zinc-400 block truncate mt-1">
                                       ID: {memberId.substring(0, 10)}
                                     </span>
@@ -919,7 +925,6 @@ function RecruitmentMatrix() {
                         <strong className="text-sm font-bold uppercase">{requester?.name || req.userId}</strong>
                         <span className="font-mono text-[10px] bg-yellow-200 border border-black px-1.5 py-0.5">PENDING APPROVAL</span>
                       </div>
-                      <p className="text-xs text-zinc-600 mt-1">{requester?.email || "No email listed"}</p>
                       {requester?.college && <p className="text-[11px] text-zinc-500 font-mono mt-0.5">{requester.college} · {requester.branch || "CSE"}</p>}
                     </div>
                     <div className="flex gap-2 pt-2 border-t border-black/20">
@@ -1058,11 +1063,10 @@ function RecruitmentMatrix() {
                     if (candidateSearch.trim()) {
                       const q = candidateSearch.toLowerCase().trim();
                       const matchName = u.name?.toLowerCase().includes(q);
-                      const matchEmail = u.email?.toLowerCase().includes(q);
                       const matchCollege = u.college?.toLowerCase().includes(q);
                       const matchSlot = slotting.toLowerCase().includes(q);
                       const matchSkills = skills.some((s: string) => s.toLowerCase().includes(q));
-                      if (!matchName && !matchEmail && !matchCollege && !matchSlot && !matchSkills) return false;
+                      if (!matchName && !matchCollege && !matchSlot && !matchSkills) return false;
                     }
                     return true;
                   });
@@ -1088,8 +1092,9 @@ function RecruitmentMatrix() {
                       (r.userId === user.id || (user.teamId && r.teamId === user.teamId)) && 
                       ['registered', 'confirmed', 'active', 'payment_under_review', 'verified', 'awaiting_payment_proof'].includes(r.status)
                     );
-                    const isMyTeamInHackathon = !!(currentTeam?.hackathonId || (registrations || []).some((r: any) => 
-                      r.teamId === currentUser?.teamId && 
+                    const isMyTeamInHackathon = !!(currentTeam && (registrations || []).some((r: any) =>
+                      r.teamId === currentTeam.id &&
+                      (!currentTeam.hackathonId || r.hackathonId === currentTeam.hackathonId) &&
                       ['registered', 'confirmed', 'active', 'payment_under_review', 'verified', 'awaiting_payment_proof'].includes(r.status)
                     ));
 
@@ -1126,7 +1131,6 @@ function RecruitmentMatrix() {
                               <h3 className="font-headline-md uppercase text-lg truncate text-ink-black font-bold">
                                 {user.name}
                               </h3>
-                              <p className="font-mono text-[11px] text-zinc-500 truncate">{user.email}</p>
                             </div>
                           </div>
 
@@ -1136,7 +1140,7 @@ function RecruitmentMatrix() {
                               🏛️ {user.college || 'Verified Institute'}
                             </span>
                             <span className="bg-amber-100 text-amber-900 px-2 py-0.5 border border-amber-300">
-                              👥 {(user as any)?.friends?.length || 0} Friends
+                              {isFriend ? '✓ IN YOUR COMRADES' : 'OPEN TO CONNECT'}
                             </span>
                           </div>
 
@@ -1231,8 +1235,9 @@ function RecruitmentMatrix() {
                       </div>
                     ) : (
                       safeTeams.filter(t => t && Array.isArray(t.memberIds) && t.memberIds.length < 4).map((team) => {
-                        const isTeamInHackathon = team.isLocked || !!team.hackathonId || (registrations || []).some((r: any) => 
+                        const isTeamInHackathon = team.isLocked || (registrations || []).some((r: any) =>
                           r.teamId === team.id && 
+                          (!team.hackathonId || r.hackathonId === team.hackathonId) &&
                           ['registered', 'confirmed', 'active', 'payment_under_review', 'verified', 'awaiting_payment_proof'].includes(r.status)
                         );
 
@@ -1429,13 +1434,12 @@ function RecruitmentMatrix() {
                       <h4 className="font-headline-md uppercase text-xl font-bold truncate text-stark-black">
                         {operativeDossier.name}
                       </h4>
-                      <p className="font-mono text-xs text-zinc-600 truncate">{operativeDossier.email}</p>
                       <div className="flex items-center gap-2 mt-1">
                         <span className="px-2 py-0.5 bg-stark-black text-white text-[10px] font-mono font-bold uppercase">
                           {operativeDossier.specialization || 'FULLSTACK DEVELOPER'}
                         </span>
                         <span className="px-2 py-0.5 bg-amber-400 text-black text-[10px] font-mono font-black uppercase">
-                          👥 {operativeDossier.friendsCount || 0} COMRADES
+                          {(currentUser as any)?.friends?.includes(operativeDossier.id) ? 'IN YOUR COMRADES' : 'OPEN TO CONNECT'}
                         </span>
                       </div>
                     </div>

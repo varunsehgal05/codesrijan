@@ -3,6 +3,10 @@ import { test, expect } from '@playwright/test';
 const URL = 'http://localhost:5173';
 
 test.describe('Registration & Universal Bypass Rejection', () => {
+  test.skip(
+    process.env.ALLOW_LIVE_MUTATING_QA !== 'true',
+    'This test submits registration to the configured API and may create a persistent account. Enable only with a disposable API and verified cleanup.'
+  );
 
   test('Student Registration and Universal Bypass Rejection on OTP', async ({ page }) => {
     // 1. Go to register

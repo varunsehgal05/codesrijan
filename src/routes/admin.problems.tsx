@@ -1,4 +1,4 @@
-import { createFileRoute } from "@tanstack/react-router";
+import { createFileRoute, Outlet, useRouterState } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import axios from "axios";
 import { API_BASE } from "../lib/utils";
@@ -9,6 +9,7 @@ export const Route = createFileRoute("/admin/problems")({
 });
 
 function AdminProblems() {
+  const routePath = useRouterState({ select: state => state.location.pathname });
   const [problems, setProblems] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   
@@ -151,6 +152,10 @@ function AdminProblems() {
     const matchesHackathon = selectedHackathonFilter === "all" || p.hackathonId === selectedHackathonFilter;
     return matchesSearch && matchesHackathon;
   });
+
+  // This catalog is the parent of /admin/problems/create. Render the matched
+  // child page instead of leaving the parent list visible over its URL.
+  if (routePath !== '/admin/problems') return <Outlet />;
 
   return (
     <div className="flex flex-col gap-6 w-full max-w-7xl mx-auto p-4 md:p-8 pb-20 font-mono text-xs">

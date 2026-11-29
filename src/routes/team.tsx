@@ -10,12 +10,13 @@ export const Route = createFileRoute("/team")({
 });
 
 function Page6() {
-  const { currentUser, teams, users, hackathons, problems, createTeam, joinTeam, refetchData } = useAppStore();
+  const { currentUser, teams, users, hackathons, problems, createTeam, joinTeam, refetchData, isLoaded } = useAppStore();
   const navigate = useNavigate();
   const [newTeamName, setNewTeamName] = useState("");
   const [joinTeamId, setJoinTeamId] = useState("");
   const [selectedHackathon, setSelectedHackathon] = useState("");
   const [selectedProblem, setSelectedProblem] = useState("");
+  const [joiningTeam, setJoiningTeam] = useState(false);
 
   const [invitations, setInvitations] = useState<any[]>([]);
   const [joinRequests, setJoinRequests] = useState<any[]>([]);
@@ -52,10 +53,18 @@ function Page6() {
     createTeam(newTeamName, currentUser.id, selectedHackathon, selectedProblem);
   };
 
-  const handleJoinTeam = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!joinTeamId || !currentUser) return;
-    joinTeam(joinTeamId, currentUser.id);
+  const handleJoinTeam = async (teamCode = joinTeamId) => {
+    if (!teamCode.trim() || !currentUser || joiningTeam) return;
+    setJoiningTeam(true);
+    try {
+      await joinTeam(teamCode);
+      toast.success("You joined the squad.");
+      navigate({ to: "/dashboard" });
+    } catch (error: any) {
+      toast.error(error.response?.data?.message || "Could not join that squad. Check the code and try again.");
+    } finally {
+      setJoiningTeam(false);
+    }
   };
 
   const actOnInvite = async (inviteId: string) => {
@@ -127,9 +136,9 @@ function Page6() {
   };
 
   const copyInvite = () => {
-     const link = `${window.location.origin}/invite/${currentTeam?.id}`;
-     navigator.clipboard.writeText(link);
-     toast("Invite link copied!");
+     if (!currentTeam?.id) return;
+     navigator.clipboard.writeText(currentTeam.id);
+     toast("Squad code copied. Share it with teammates to join.");
   };
 
   const actOnRequest = async (reqId: string, action: 'accept' | 'reject') => {
@@ -144,6 +153,16 @@ function Page6() {
       toast.error(err.response?.data?.message || `Failed to ${action} request`);
     }
   };
+
+  if (!isLoaded) {
+    return (
+      <main className="min-h-[60vh] flex items-center justify-center p-8">
+        <div role="status" className="bg-white border-4 border-black p-6 font-mono font-bold uppercase shadow-[6px_6px_0_#000]">
+          Loading squad access…
+        </div>
+      </main>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-background text-on-background">
@@ -203,7 +222,7 @@ function Page6() {
             {/* Join Team */}
             <div className="bg-surface p-8 neo-brutal-card">
               <h1 className="font-display-lg text-headline-lg text-ink-black mb-4">Join Team</h1>
-              <form onSubmit={handleJoinTeam} className="flex flex-col gap-4">
+              <form onSubmit={e => { e.preventDefault(); void handleJoinTeam(); }} className="flex flex-col gap-4">
                 <input
                   type="text"
                   placeholder="Team Invite Code (e.g. t-12345)"
@@ -212,8 +231,8 @@ function Page6() {
                   onChange={e => setJoinTeamId(e.target.value)}
                   className="w-full bg-surface-bright py-4 px-4 font-code-snippet text-stark-black brutal-border brutal-shadow-hover focus:outline-none"
                 />
-                <button type="submit" className="bg-ink-black text-pure-white font-headline-md px-6 py-4 border-2 border-ink-black shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] hover:-translate-y-1 hover:-translate-x-1 hover:shadow-[6px_6px_0px_0px_rgba(0,0,0,1)] mt-2">
-                  JOIN WITH CODE
+                <button type="submit" disabled={joiningTeam} className="bg-ink-black text-pure-white font-headline-md px-6 py-4 border-2 border-ink-black shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] hover:-translate-y-1 hover:-translate-x-1 hover:shadow-[6px_6px_0px_0px_rgba(0,0,0,1)] mt-2 disabled:opacity-60 disabled:cursor-wait">
+                  {joiningTeam ? "JOINING SQUAD…" : "JOIN WITH CODE"}
                 </button>
               </form>
               <div className="mt-8 border-t-2 border-ink-black pt-6">
@@ -228,7 +247,7 @@ function Page6() {
                              <span className="font-bold uppercase text-electric-blue">{team.name}</span>
                              <span className="text-xs ml-2 text-text-muted">({(team.members || team.memberIds || []).length} members)</span>
                            </div>
-                           <button onClick={() => { setJoinTeamId(team.id); handleJoinTeam({ preventDefault: () => {} } as any); }} className="bg-electric-blue text-white font-bold text-xs px-3 py-1 border-2 border-ink-black hover:-translate-y-0.5">REQUEST JOIN</button>
+                           <button type="button" disabled={joiningTeam} onClick={() => void handleJoinTeam(team.id)} className="bg-electric-blue text-white font-bold text-xs px-3 py-1 border-2 border-ink-black hover:-translate-y-0.5 disabled:opacity-60">REQUEST JOIN</button>
                         </div>
                      ))
                   )}
@@ -307,7 +326,7 @@ function Page6() {
                   </button>
                   {currentTeam.leaderId === currentUser?.id && (
                      <button onClick={copyInvite} className="px-4 py-2 bg-electric-blue text-black font-bold text-sm uppercase hover:bg-black hover:text-white transition-colors border-2 border-ink-black shadow-[2px_2px_0px_0px_rgba(0,0,0,1)]">
-                        COPY INVITE LINK
+                        COPY SQUAD CODE
                      </button>
                   )}
                 </div>

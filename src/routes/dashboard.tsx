@@ -11,7 +11,13 @@ export const Route = createFileRoute("/dashboard")({
 
 function DashboardPage() {
     const navigate = useNavigate();
-    const { currentUser, teams, hackathons, users, registrations, isLoaded, logout } = useAppStore();
+    const { currentUser, teams, hackathons, users, registrations, isLoaded, logout, authError, teamsError, refetchData } = useAppStore();
+    const [retryingConnection, setRetryingConnection] = useState(false);
+    const [clientReady, setClientReady] = useState(false);
+    const hasSessionToken = typeof window !== "undefined"
+        && Boolean(localStorage.getItem("codesrijan_auth_token")?.trim());
+
+    useEffect(() => setClientReady(true), []);
 
     const handleLogout = () => {
         logout();
@@ -37,8 +43,9 @@ function DashboardPage() {
     const [kickTarget, setKickTarget] = useState<{ id: string; name: string } | null>(null);
     const [kicking, setKicking] = useState(false);
 
-    const isInHackathon = !!(userTeam?.hackathonId || (registrations || []).some((r: any) => 
-        (r.teamId === userTeam?.id || (userTeam?.id && r.userId === currentUser?.id)) && 
+    const isInHackathon = !!(userTeam && (registrations || []).some((r: any) =>
+        (r.teamId === userTeam.id || (r.userId === currentUser?.id && r.hackathonId === userTeam.hackathonId)) &&
+        (!userTeam.hackathonId || r.hackathonId === userTeam.hackathonId) &&
         ['registered', 'confirmed', 'active', 'payment_under_review', 'verified', 'awaiting_payment_proof'].includes(r.status)
     ));
 
@@ -124,7 +131,7 @@ function DashboardPage() {
 
     const myRank = rankedTeams.findIndex(t => t.id === userTeam?.id) + 1;
 
-    if (!isLoaded) {
+    if (!clientReady || !isLoaded || (!currentUser && hasSessionToken && !authError)) {
         return (
             <div className="min-h-screen bg-background flex flex-col items-center justify-center p-8">
                 <div className="w-16 h-16 border-4 border-ink-black border-t-electric-blue rounded-full animate-spin mb-4"></div>
@@ -134,6 +141,27 @@ function DashboardPage() {
     }
 
     if (!currentUser) {
+        if (authError || hasSessionToken) {
+            return (
+                <main className="min-h-[60vh] flex items-center justify-center p-8">
+                    <section role="alert" className="bg-white border-4 border-black p-8 max-w-lg w-full text-center shadow-[8px_8px_0_#000]">
+                        <h1 className="font-display-lg text-3xl uppercase mb-3">SERVICE UNAVAILABLE</h1>
+                        <p className="font-mono text-sm mb-6">{authError}</p>
+                        <button
+                            type="button"
+                            disabled={retryingConnection}
+                            onClick={async () => {
+                                setRetryingConnection(true);
+                                try { await refetchData(); } finally { setRetryingConnection(false); }
+                            }}
+                            className="bg-electric-blue text-white px-6 py-3 font-bold uppercase border-2 border-black disabled:opacity-60"
+                        >
+                            {retryingConnection ? "RETRYING…" : "TRY AGAIN"}
+                        </button>
+                    </section>
+                </main>
+            );
+        }
         return (
             <div className="min-h-screen bg-background flex flex-col items-center justify-center p-8">
                 <h1 className="font-display-lg text-4xl mb-4">ACCESS DENIED</h1>
@@ -192,7 +220,7 @@ function DashboardPage() {
                     const steps = [
                         {
                             id: 'profile',
-                            title: '1. Profile Intelligence',
+                            title: 'Profile Intelligence',
                             done: isProfileComplete,
                             desc: 'Add bio, technical skills, or GitHub portfolio link.',
                             link: '/profile',
@@ -200,7 +228,7 @@ function DashboardPage() {
                         },
                         {
                             id: 'squad',
-                            title: '2. Squad Allocation',
+                            title: 'Squad Allocation',
                             done: hasSquad,
                             desc: hasSquad ? `Connected to squad "${userTeam?.name ?? ""}".` : 'Recruit teammates or join a 1-4 operative squad.',
                             link: '/recruitment',
@@ -208,7 +236,7 @@ function DashboardPage() {
                         },
                         {
                             id: 'enrollment',
-                            title: '3. Hackathon Enrollment',
+                            title: 'Hackathon Enrollment',
                             done: isEnrolled,
                             desc: isEnrolled ? 'Successfully registered for hackathon.' : 'Register your operative identity for active event.',
                             link: '/hackathons',
@@ -216,15 +244,15 @@ function DashboardPage() {
                         },
                         ...(isPaymentRequired ? [{
                             id: 'payment',
-                            title: '4. Payment Verification',
+                            title: 'Payment Verification',
                             done: isPaymentVerified,
-                            desc: userRegistration?.paymentStatus === 'under_review' ? 'Proof submitted — awaiting admin approval.' : 'Submit transaction reference and payment screenshot.',
+                            desc: userRegistration?.paymentStatus === 'payment_under_review' ? 'Proof submitted — awaiting admin approval.' : 'Submit transaction reference and payment screenshot.',
                             link: '/payment',
                             action: 'Verify Payment'
                         }] : []),
                         {
                             id: 'track',
-                            title: '5. Problem Statement Track',
+                            title: 'Problem Statement Track',
                             done: hasTrack,
                             desc: hasTrack ? `Locked track: ${userTeam?.problemId ?? ""}` : (hasSquad ? 'Lock an active problem statement for your team.' : 'Requires active squad before track selection.'),
                             link: '/problems',
@@ -232,7 +260,7 @@ function DashboardPage() {
                         },
                         {
                             id: 'submit',
-                            title: '6. Payload Submission',
+                            title: 'Payload Submission',
                             done: hasSubmitted,
                             desc: hasSubmitted ? 'Final payload delivered successfully.' : 'Upload repository URL and project demo before deadline.',
                             link: '/workspace',
@@ -251,7 +279,7 @@ function DashboardPage() {
                                         <h3 className="font-headline-md text-xl uppercase tracking-tight text-stark-black">
                                             OPERATIVE MISSION READINESS
                                         </h3>
-                                        <span className={`px-2 py-0.5 text-[10px] font-label-bold uppercase ${allDone ? 'bg-success text-pure-white' : 'bg-warning text-stark-black'}`}>
+                                        <span className={`px-2 py-0.5 text-xs font-label-bold uppercase ${allDone ? 'bg-success text-pure-white' : 'bg-warning text-stark-black'}`}>
                                             {allDone ? 'FULL CLEARANCE' : `${completedCount} / ${steps.length} COMPLETED`}
                                         </span>
                                     </div>
@@ -260,7 +288,7 @@ function DashboardPage() {
                                     </p>
                                 </div>
                                 <div className="flex flex-col items-end gap-1 w-full md:w-56">
-                                    <div className="flex justify-between w-full text-[10px] font-mono text-zinc-500 uppercase">
+                                    <div className="flex justify-between w-full text-xs font-mono text-zinc-600 uppercase">
                                         <span>Checklist Progress</span>
                                         <span className="font-bold text-ink-black">{Math.round((completedCount / steps.length) * 100)}%</span>
                                     </div>
@@ -274,23 +302,23 @@ function DashboardPage() {
                             </div>
 
                             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                                {steps.map(step => (
+                                {steps.map((step, index) => (
                                     <div
                                         key={step.id}
                                         className={`p-4 brutal-border flex flex-col justify-between ${step.done ? 'bg-surface-bright/50 border-stark-black' : 'bg-surface-container-lowest border-electric-blue'}`}
                                     >
                                         <div>
                                             <div className="flex justify-between items-center mb-1">
-                                                <span className="font-label-bold text-xs uppercase text-stark-black">{step.title}</span>
+                                                <span className="font-label-bold text-xs uppercase text-stark-black">{index + 1}. {step.title}</span>
                                                 <span className={`material-symbols-outlined text-sm ${step.done ? 'text-success' : 'text-zinc-400'}`}>
                                                     {step.done ? 'check_circle' : 'radio_button_unchecked'}
                                                 </span>
                                             </div>
-                                            <p className="font-code-snippet text-[11px] text-zinc-700 mb-3 font-medium">{step.desc}</p>
+                                            <p className="font-code-snippet text-sm text-zinc-700 mb-3 font-medium">{step.desc}</p>
                                         </div>
                                         <Link
                                             to={step.link}
-                                            className={`font-label-bold text-[10px] uppercase px-3 py-1.5 brutal-border text-center transition-all ${step.done ? 'bg-stark-black text-pure-white hover:bg-surface-variant' : 'bg-electric-blue text-pure-white hover:-translate-y-0.5 brutal-shadow-hover'}`}
+                                            className={`font-label-bold text-xs uppercase px-3 py-1.5 brutal-border text-center transition-all ${step.done ? 'bg-stark-black text-pure-white hover:bg-surface-variant' : 'bg-electric-blue text-pure-white hover:-translate-y-0.5 brutal-shadow-hover'}`}
                                         >
                                             {step.action} →
                                         </Link>
@@ -335,7 +363,7 @@ function DashboardPage() {
                                 <div className="bg-surface-container-highest border-4 border-stark-black p-6 shadow-[6px_6px_0px_0px_#000000] space-y-6">
                                     <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2 border-b-2 border-stark-black pb-4">
                                         <div>
-                                            <span className="text-[10px] font-mono font-bold uppercase bg-electric-blue text-white px-2 py-0.5">
+                                            <span className="text-xs font-mono font-bold uppercase bg-electric-blue text-white px-2 py-0.5">
                                                 EXECUTIVE OVERSIGHT
                                             </span>
                                             <h3 className="font-display-md text-xl uppercase mt-1">
@@ -354,21 +382,21 @@ function DashboardPage() {
                                         </h4>
                                         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs font-mono">
                                             <div className="bg-pure-white p-3 border-2 border-black">
-                                                <span className="text-[10px] text-zinc-500 uppercase block font-bold">Total Hackers</span>
+                                                <span className="text-xs text-zinc-600 uppercase block font-bold">Total Hackers</span>
                                                 <strong className="text-xl text-stark-black">{(users || []).filter(u => u.role === 'student').length}</strong>
                                             </div>
                                             <div className="bg-pure-white p-3 border-2 border-black">
-                                                <span className="text-[10px] text-zinc-500 uppercase block font-bold">Active Squads</span>
+                                                <span className="text-xs text-zinc-600 uppercase block font-bold">Active Squads</span>
                                                 <strong className="text-xl text-stark-black">{(teams || []).length}</strong>
                                             </div>
                                             <div className="bg-pure-white p-3 border-2 border-black">
-                                                <span className="text-[10px] text-zinc-500 uppercase block font-bold">Revenue Settled</span>
+                                                <span className="text-xs text-zinc-600 uppercase block font-bold">Revenue Settled</span>
                                                 <strong className="text-xl text-emerald-600">
                                                     ₹{(registrations || []).reduce((acc: number, r: any) => (r.paymentStatus === 'verified' || r.status === 'registered') ? acc + (Number(r.feeAmount) || 0) : acc, 0)}
                                                 </strong>
                                             </div>
                                             <div className="bg-pure-white p-3 border-2 border-black">
-                                                <span className="text-[10px] text-zinc-500 uppercase block font-bold">Payment Audits</span>
+                                                <span className="text-xs text-zinc-600 uppercase block font-bold">Payment Audits</span>
                                                 <strong className="text-xl text-amber-600">
                                                     {(registrations || []).filter((r: any) => r.paymentStatus === 'payment_under_review' || r.paymentStatus === 'under_review').length} Pending
                                                 </strong>
@@ -417,7 +445,7 @@ function DashboardPage() {
                                 </div>
                             ) : currentUser.role === 'mentor' ? (
                                 <div className="bg-surface-container-highest border-4 border-stark-black p-6 shadow-[6px_6px_0px_0px_#000000] space-y-4">
-                                    <span className="text-[10px] font-mono font-bold uppercase bg-electric-blue text-white px-2 py-0.5">
+                                    <span className="text-xs font-mono font-bold uppercase bg-electric-blue text-white px-2 py-0.5">
                                         OFFICIAL MENTOR
                                     </span>
                                     <h3 className="font-display-md text-xl uppercase">Mentor Guidance Directorate</h3>
@@ -428,7 +456,7 @@ function DashboardPage() {
                                 </div>
                             ) : currentUser.role === 'judge' ? (
                                 <div className="bg-surface-container-highest border-4 border-stark-black p-6 shadow-[6px_6px_0px_0px_#000000] space-y-4">
-                                    <span className="text-[10px] font-mono font-bold uppercase bg-[#FFD700] text-black px-2 py-0.5">
+                                    <span className="text-xs font-mono font-bold uppercase bg-[#FFD700] text-black px-2 py-0.5">
                                         OFFICIAL JUDGE
                                     </span>
                                     <h3 className="font-display-md text-xl uppercase">Judge Evaluation Directorate</h3>
@@ -437,6 +465,22 @@ function DashboardPage() {
                                         Enter Judge Command Center
                                     </Link>
                                 </div>
+                            ) : teamsError ? (
+                                <section role="alert" className="bg-amber-100 border-4 border-black p-6 shadow-[6px_6px_0_#000]">
+                                    <h3 className="font-label-bold text-xl uppercase mb-2">SQUAD DATA UNAVAILABLE</h3>
+                                    <p className="font-mono text-sm mb-4">{teamsError} Your existing squad status is unknown until data loads.</p>
+                                    <button
+                                        type="button"
+                                        disabled={retryingConnection}
+                                        onClick={async () => {
+                                            setRetryingConnection(true);
+                                            try { await refetchData(); } finally { setRetryingConnection(false); }
+                                        }}
+                                        className="bg-electric-blue text-white px-5 py-3 font-bold uppercase border-2 border-black disabled:opacity-60"
+                                    >
+                                        {retryingConnection ? "RETRYING…" : "RETRY SQUAD LOAD"}
+                                    </button>
+                                </section>
                             ) : !userTeam ? (
                                 <div className="space-y-4">
                                     {Boolean((currentUser as any)?.teamLeaveCooldownUntil && new Date((currentUser as any).teamLeaveCooldownUntil).getTime() > Date.now()) && (
@@ -509,7 +553,7 @@ function DashboardPage() {
                                                 <button disabled className="bg-zinc-400 text-zinc-700 font-label-bold px-4 py-3 text-xs w-full uppercase block max-w-sm cursor-not-allowed border-2 border-zinc-600 opacity-80">
                                                     🔒 DISSOLVE SQUAD (LOCKED IN HACKATHON)
                                                 </button>
-                                                <p className="text-[11px] font-mono text-error font-bold leading-tight">
+                                                <p className="text-sm font-mono text-error font-bold leading-tight">
                                                     ⚠️ Squad is actively deployed in a hackathon arena. You must withdraw from the hackathon before dissolving the squad.
                                                 </p>
                                             </div>
@@ -654,7 +698,7 @@ function DashboardPage() {
                             <span className="material-symbols-outlined text-2xl animate-pulse">warning</span>
                             <div>
                                 <h3 className="font-headline-md text-base sm:text-lg uppercase font-black tracking-tight">CRITICAL HAZARD: IRREVOCABLE DISSOLUTION</h3>
-                                <p className="text-[10px] font-bold uppercase tracking-wider opacity-90">Squad Destruct Protocol</p>
+                                <p className="text-xs font-bold uppercase tracking-wider opacity-90">Squad Destruct Protocol</p>
                             </div>
                         </div>
 
@@ -664,9 +708,9 @@ function DashboardPage() {
                             </p>
                             <div className="bg-zinc-100 border-2 border-stark-black p-3 font-black text-sm uppercase text-error tracking-wider flex items-center justify-between">
                                 <span>{userTeam?.name || 'ACTIVE SQUAD'}</span>
-                                <span className="bg-stark-black text-white text-[10px] px-2 py-0.5">ID: {userTeam?.id}</span>
+                                <span className="bg-stark-black text-white text-xs px-2 py-0.5">ID: {userTeam?.id}</span>
                             </div>
-                            <div className="bg-rose-50 border-2 border-error p-3.5 space-y-1.5 text-rose-900 font-bold text-[11px]">
+                            <div className="bg-rose-50 border-2 border-error p-3.5 space-y-1.5 text-rose-900 font-bold text-sm">
                                 <div className="flex items-start gap-1.5">
                                     <span className="text-error font-black">✕</span>
                                     <span>All {(userTeam?.memberIds || []).length || 1} operatives will be immediately ejected into free agent standing.</span>
@@ -727,7 +771,7 @@ function DashboardPage() {
                                 <span className="material-symbols-outlined text-2xl animate-pulse">person_remove</span>
                                 <div>
                                     <h3 className="font-headline-md text-base uppercase font-black tracking-tight">EXPULSION PROTOCOL // SQUAD PURGE</h3>
-                                    <p className="text-[10px] font-bold uppercase tracking-wider opacity-90">Squad Member Removal</p>
+                                    <p className="text-xs font-bold uppercase tracking-wider opacity-90">Squad Member Removal</p>
                                 </div>
                             </div>
                             <button
@@ -747,9 +791,9 @@ function DashboardPage() {
                             </p>
                             <div className="bg-zinc-100 border-2 border-stark-black p-3 font-black text-sm uppercase text-error tracking-wider flex items-center justify-between">
                                 <span>{kickTarget.name}</span>
-                                <span className="bg-stark-black text-white text-[10px] px-2 py-0.5">ID: {kickTarget.id}</span>
+                                <span className="bg-stark-black text-white text-xs px-2 py-0.5">ID: {kickTarget.id}</span>
                             </div>
-                            <div className="bg-rose-50 border-2 border-error p-3 space-y-1 text-rose-900 font-bold text-[11px]">
+                            <div className="bg-rose-50 border-2 border-error p-3 space-y-1 text-rose-900 font-bold text-sm">
                                 <p>• The operative will lose instant access to the squad workspace and deliverables.</p>
                                 <p>• An official expulsion notification will be dispatched to their notification matrix.</p>
                             </div>

@@ -33,7 +33,7 @@ export const getNotificationTag = (notification: any) => {
 };
 
 export function NotificationCenterComponent() {
-    const { currentUser } = useAppStore();
+    const { currentUser, isLoaded } = useAppStore();
     const navigate = useNavigate();
     const [notifications, setNotifications] = useState<any[]>([]);
     const [loading, setLoading] = useState(true);
@@ -62,12 +62,13 @@ export function NotificationCenterComponent() {
     };
 
     useEffect(() => {
+        if (!isLoaded) return;
         if (!currentUser) {
-            navigate({ to: '/login' });
+            navigate({ to: '/login', replace: true });
             return;
         }
-        fetchNotifications();
-    }, [currentUser]);
+        void fetchNotifications();
+    }, [isLoaded, currentUser?.id, navigate]);
 
     // Handle single item deletion
     const handleDeleteOne = async (id: string, e: React.MouseEvent) => {

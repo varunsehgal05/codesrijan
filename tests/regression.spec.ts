@@ -1,6 +1,10 @@
 import { test, expect } from '@playwright/test';
 
 test.describe('Registration and Squad Builder Regression', () => {
+    test.skip(
+        process.env.ALLOW_MUTATING_QA !== 'true',
+        'This test posts a registration to localhost:5001 and requires a disposable backend with verified cleanup.'
+    );
     test.beforeEach(async ({ page }) => {
         // Register a new test user directly via API for isolation
         const email = `testuser_${Date.now()}@example.com`;

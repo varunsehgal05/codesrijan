@@ -2,6 +2,7 @@ import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useState } from "react";
 import axios from "axios";
 import { useAppStore } from "../lib/store";
+import { localDateTimeToIso } from "../lib/registrationWindow";
 
 const API_URL = (import.meta.env.VITE_API_URL ? (import.meta.env.VITE_API_URL.endsWith('/api') ? import.meta.env.VITE_API_URL : import.meta.env.VITE_API_URL + '/api') : 'https://codesrijan-api-6tfr.onrender.com/api');
 
@@ -62,8 +63,8 @@ function CreateHackathonPage() {
                 eligibilityRules: eligibility,
                 teamSizeMin,
                 teamSizeMax,
-                registrationStart,
-                registrationEnd,
+                registrationStart: localDateTimeToIso(registrationStart),
+                registrationEnd: localDateTimeToIso(registrationEnd),
                 startDate,
                 endDate,
                 submissionDeadline,
@@ -146,6 +147,7 @@ function CreateHackathonPage() {
                             <label className="font-label-bold uppercase text-ink-black">Registration End</label>
                             <input value={registrationEnd} onChange={e => setRegistrationEnd(e.target.value)} type="datetime-local" className="w-full bg-surface-container py-3 px-4 font-code-snippet brutal-border focus:ring-2 focus:outline-none" required />
                         </div>
+                        <p className="md:col-span-2 text-[11px] font-mono text-zinc-600">Registration times use your device's timezone and are saved as exact instants.</p>
                     </div>
 
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-6">

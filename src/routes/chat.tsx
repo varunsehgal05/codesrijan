@@ -676,7 +676,7 @@ function ChatDashboard() {
                     <span className="material-symbols-outlined text-electric-blue text-lg">shield</span>
                     <div>
                       <span className="text-[10px] text-zinc-500 uppercase block font-bold">Transmission Security</span>
-                      <strong className="text-stark-black">AES-256 E2E ENCRYPTED</strong>
+                      <strong className="text-stark-black">AUTHENTICATED TEAM CHAT</strong>
                     </div>
                   </div>
                   <div className="bg-pure-white p-3 brutal-border flex items-center gap-2.5">

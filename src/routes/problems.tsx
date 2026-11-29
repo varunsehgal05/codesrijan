@@ -1,5 +1,8 @@
 import { createFileRoute, useNavigate, Link } from "@tanstack/react-router";
 import { useAppStore, resolveUserTeam } from "../lib/store";
+import { dedupeHackathons } from "../lib/hackathonCatalog";
+import { feeBasisLabel, formatHackathonFee, resolveHackathonPricing } from "../lib/hackathonPricing";
+import { areProblemStatementsReleased } from "../lib/problemRelease";
 import { useState, useEffect, useMemo } from "react";
 import axios from "axios";
 import { toast } from "react-hot-toast";
@@ -30,7 +33,7 @@ const TRACK_SLOTS = [
 ];
 
 function ProblemsPage() {
-  const { currentUser, isLoaded, hackathons, teams, assignProblem } = useAppStore();
+  const { currentUser, teams, assignProblem } = useAppStore();
   const navigate = useNavigate();
 
   const [searchQuery, setSearchQuery] = useState("");
@@ -38,25 +41,48 @@ function ProblemsPage() {
   const [selectedTrack, setSelectedTrack] = useState<string>("ALL");
   const [problems, setProblems] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState(false);
+  const [retryCount, setRetryCount] = useState(0);
   const [inspectingProblem, setInspectingProblem] = useState<any | null>(null);
+  const [catalogEvents, setCatalogEvents] = useState<any[]>([]);
+  const [catalogLoading, setCatalogLoading] = useState(true);
+  const [catalogError, setCatalogError] = useState(false);
+  const [catalogRetry, setCatalogRetry] = useState(0);
 
   const API_URL = (import.meta.env.VITE_API_URL ? (import.meta.env.VITE_API_URL.endsWith('/api') ? import.meta.env.VITE_API_URL : import.meta.env.VITE_API_URL + '/api') : 'https://codesrijan-api-6tfr.onrender.com/api');
 
+  // Use a fresh public catalog response here instead of stale client-cache pricing.
+  useEffect(() => {
+    let active = true;
+    setCatalogLoading(true);
+    setCatalogError(false);
+    axios.get(`${API_URL}/hackathons`, { timeout: 15000 })
+      .then((response) => {
+        if (!active) return;
+        if (!Array.isArray(response.data)) throw new Error("Unexpected hackathon catalog response");
+        setCatalogEvents(response.data);
+      })
+      .catch(() => {
+        if (!active) return;
+        setCatalogEvents([]);
+        setCatalogError(true);
+      })
+      .finally(() => {
+        if (active) setCatalogLoading(false);
+      });
+    return () => { active = false; };
+  }, [API_URL, catalogRetry]);
+
   // Filter genuine hackathons (avoid duplicates)
   const genuineHackathons = useMemo(() => {
-    const list: any[] = [];
-    hackathons.forEach(h => {
-      if (!list.some(existing => existing.id === h.id || existing.title === h.title || existing.name === h.name)) {
-        list.push(h);
-      }
-    });
-    return list;
-  }, [hackathons]);
+    return dedupeHackathons(catalogEvents);
+  }, [catalogEvents]);
 
   // Set default selected hackathon once loaded
   useEffect(() => {
-    if (genuineHackathons.length > 0 && !selectedHackathonId) {
-      setSelectedHackathonId(genuineHackathons[0].id);
+    const firstArena = genuineHackathons[0];
+    if (firstArena && !selectedHackathonId) {
+      setSelectedHackathonId(firstArena.id);
     }
   }, [genuineHackathons, selectedHackathonId]);
 
@@ -67,25 +93,24 @@ function ProblemsPage() {
 
   // Check if problem statements are revealed for the selected hackathon
   const isProblemRevealed = useMemo(() => {
-    if (!currentHackathon) return false;
-    if (currentUser?.role === 'admin') return true;
-    if (currentHackathon.problemStatementsRevealed === true) return true;
-    if (currentHackathon.problemRevealMode === 'immediate') return true;
-    if (currentHackathon.startDate) {
-      const start = new Date(currentHackathon.startDate);
-      if (new Date() >= start) return true;
-    }
-    return false;
+    return currentUser?.role === 'admin' || areProblemStatementsReleased(currentHackathon);
   }, [currentHackathon, currentUser]);
 
   // Fetch problems when selected hackathon changes
   useEffect(() => {
-    if (!currentHackathon) return;
+    let active = true;
+    setProblems([]);
+    setLoadError(false);
+    if (!currentHackathon) {
+      setLoading(false);
+      return;
+    }
     const fetchProblems = async () => {
       setLoading(true);
       try {
-        const res = await axios.get(`${API_URL}/hackathons/${currentHackathon.id}/problems`);
-        if (Array.isArray(res.data)) {
+        const res = await axios.get(`${API_URL}/hackathons/${currentHackathon.id}/problems`, { timeout: 15000 });
+        if (!active) return;
+        if (Array.isArray(res.data) && res.data.every((problem: unknown) => problem !== null && typeof problem === 'object' && !Array.isArray(problem))) {
           setProblems(res.data.map((p: any) => ({
             ...p,
             hackathonName: currentHackathon.name || currentHackathon.title,
@@ -93,15 +118,21 @@ function ProblemsPage() {
           })));
         } else {
           setProblems([]);
+          setLoadError(true);
         }
       } catch (err) {
+        if (!active) return;
         setProblems([]);
+        setLoadError(true);
       } finally {
-        setLoading(false);
+        if (active) setLoading(false);
       }
     };
     fetchProblems();
-  }, [currentHackathon?.id, API_URL]);
+    return () => {
+      active = false;
+    };
+  }, [currentHackathon?.id, API_URL, retryCount]);
 
   const userTeam = resolveUserTeam(teams, currentUser);
   const isSquadLeader = Boolean(
@@ -260,6 +291,7 @@ function ProblemsPage() {
               </span>
               <input
                 type="text"
+                aria-label="Search hackathons and problem statements"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Search hackathons, problem titles, domains, tech stacks, or keywords..."
@@ -282,7 +314,7 @@ function ProblemsPage() {
           <div className="flex items-center justify-between">
             <h2 className="text-xs font-mono font-black uppercase tracking-wider text-stark-black flex items-center gap-2">
               <span className="material-symbols-outlined text-sm text-electric-blue">sports_esports</span>
-              1. SELECT HACKATHON ARENA ({filteredHackathons.length})
+              1. SELECT HACKATHON ARENA ({catalogLoading ? '…' : filteredHackathons.length})
             </h2>
             <span className="text-[10px] font-mono text-zinc-500 uppercase">
               CLICK ANY ARENA TO VIEW DIRECTIVES
@@ -290,14 +322,25 @@ function ProblemsPage() {
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            {filteredHackathons.length === 0 ? (
+            {catalogLoading ? (
+              <div className="col-span-full bg-pure-white border-2 border-stark-black p-6 text-center font-mono text-xs text-zinc-600" role="status">
+                LOADING CURRENT ARENA AND PRICING DATA…
+              </div>
+            ) : catalogError ? (
+              <div className="col-span-full bg-pure-white border-2 border-stark-black p-6 text-center font-mono text-xs text-zinc-700" role="alert">
+                CURRENT ARENA DATA COULD NOT BE LOADED. PRICES ARE HIDDEN UNTIL THE LIVE CATALOG IS AVAILABLE.
+                <button onClick={() => setCatalogRetry((attempt) => attempt + 1)} className="ml-3 border-2 border-black bg-electric-blue px-3 py-2 font-bold text-white">
+                  RETRY
+                </button>
+              </div>
+            ) : filteredHackathons.length === 0 ? (
               <div className="col-span-full bg-pure-white border-2 border-stark-black p-6 text-center font-mono text-xs text-zinc-500">
                 NO HACKATHONS FOUND MATCHING "{searchQuery}". TRY CLEARING SEARCH.
               </div>
             ) : (
               filteredHackathons.map((h) => {
                 const isSelected = (currentHackathon?.id === h.id);
-                const isPaid = (h.entryFee && h.entryFee > 0) || h.isPaid;
+                const pricing = resolveHackathonPricing(h);
                 const isLive = h.status === 'live' || h.status === 'active';
 
                 return (
@@ -313,9 +356,12 @@ function ProblemsPage() {
                     <div className="flex items-start justify-between gap-2 w-full">
                       <div className="flex items-center gap-2 flex-wrap">
                         <span className={`text-[10px] font-mono font-black px-2 py-0.5 border border-stark-black uppercase ${
-                          isPaid ? 'bg-amber-300 text-stark-black' : 'bg-emerald-300 text-stark-black'
+                          pricing.status === 'paid' ? 'bg-amber-300 text-stark-black' :
+                          pricing.status === 'free' ? 'bg-emerald-300 text-stark-black' : 'bg-rose-200 text-stark-black'
                         }`}>
-                          {isPaid ? `PAID ARENA (₹${h.entryFee || 149})` : 'FREE ARENA ($0)'}
+                          {pricing.status === 'paid'
+                            ? `PAID ARENA (${formatHackathonFee(pricing.amount, pricing.currency)} / ${feeBasisLabel(pricing.feeBasis)})`
+                            : pricing.status === 'free' ? 'FREE ARENA' : 'FEE UNAVAILABLE'}
                         </span>
                         {isLive && (
                           <span className="text-[10px] font-mono font-black px-2 py-0.5 bg-rose-500 text-white border border-stark-black uppercase flex items-center gap-1">
@@ -467,7 +513,22 @@ function ProblemsPage() {
                 {loading ? (
                   <div className="bg-pure-white border-4 border-stark-black p-12 text-center font-mono text-xs font-bold uppercase">
                     <span className="material-symbols-outlined text-3xl animate-spin text-electric-blue mb-2 block">sync</span>
-                    DECRYPTING ARENA PROBLEM MATRIX...
+                    LOADING PUBLISHED DIRECTIVES...
+                  </div>
+                ) : loadError ? (
+                  <div role="alert" className="bg-pure-white border-4 border-rose-600 p-12 text-center space-y-3 shadow-[4px_4px_0px_0px_rgba(0,0,0,1)]">
+                    <h3 className="font-headline-md text-base uppercase font-bold text-stark-black">
+                      COULD NOT LOAD DIRECTIVES
+                    </h3>
+                    <p className="font-mono text-xs text-zinc-600 max-w-md mx-auto">
+                      The arena data could not be reached. Check your connection and retry.
+                    </p>
+                    <button
+                      onClick={() => setRetryCount((count) => count + 1)}
+                      className="mt-2 bg-stark-black text-white px-4 py-2 font-mono text-xs font-bold border-2 border-stark-black hover:bg-electric-blue cursor-pointer"
+                    >
+                      RETRY
+                    </button>
                   </div>
                 ) : filteredProblems.length === 0 ? (
                   <div className="bg-pure-white border-4 border-stark-black p-12 text-center space-y-3 shadow-[4px_4px_0px_0px_rgba(0,0,0,1)]">

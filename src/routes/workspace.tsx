@@ -106,7 +106,7 @@ function WorkspaceHUD() {
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isCreating, editingTask, isSubmitting, isRequestingMentor, showTrackDossier, showWorkspaceWithdrawModal]);
+  }, [isTaskModalOpen, isSubmitting, isRequestingMentor, showTrackDossier, showWorkspaceWithdrawModal]);
 
   const API_URL = (import.meta.env.VITE_API_URL ? (import.meta.env.VITE_API_URL.endsWith('/api') ? import.meta.env.VITE_API_URL : import.meta.env.VITE_API_URL + '/api') : 'https://codesrijan-api-6tfr.onrender.com/api');
 
@@ -278,33 +278,6 @@ function WorkspaceHUD() {
     } catch (e: any) { toast.error(e.response?.data?.message || "Failed to request mentor."); }
   };
 
-  const handleTaskUpdate = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!editingTask) return;
-    if (!editForm.title.trim()) {
-      toast.error("Objective title cannot be empty.");
-      return;
-    }
-    try {
-      const token = localStorage.getItem("codesrijan_auth_token");
-      if (!userTeam) return;
-      const BASE = API_URL.endsWith('/api') ? API_URL : `${API_URL}/api`;
-      await axios.put(`${BASE}/teams/${userTeam.id}/tasks/${editingTask.id}`, {
-        title: editForm.title.trim(),
-        description: editForm.description,
-        status: (editForm as any).status || editingTask.status || 'todo',
-        priority: editForm.priority || 'medium',
-        assignedTo: editForm.assignedTo || '',
-        dueDate: editForm.dueDate || ''
-      }, { headers: { Authorization: `Bearer ${token}` } });
-      handleCloseTaskModal();
-      toast.success("Objective updated successfully.");
-      refetchData();
-    } catch (err: any) {
-      toast.error(`Error updating task: ${err.response?.data?.message || err.message}`);
-    }
-  };
-
   useEffect(() => {
     if (userTeam) {
       setGithubLink(userTeam.githubLink || userTeam.repositoryUrl || "");
@@ -314,11 +287,16 @@ function WorkspaceHUD() {
   }, [userTeam]);
 
   useEffect(() => {
-    if (isLoaded && !currentUser) navigate({ to: "/login" });
+    if (isLoaded && !currentUser) {
+      navigate({ to: "/login", replace: true });
+    } else if (isLoaded && currentUser?.role === "mentor") {
+      navigate({ to: "/mentor-command-center", replace: true });
+    }
   }, [isLoaded, currentUser, navigate]);
 
   if (!isLoaded) return <p role="status" className="p-8">Loading your workspace…</p>;
   if (!currentUser) return <div className="min-h-screen bg-background" />;
+  if (currentUser.role === "mentor") return <p role="status" className="p-8">Opening your Mentor Command Center…</p>;
 
   if (!userTeam) {
     return (
@@ -998,7 +976,7 @@ function WorkspaceHUD() {
                   type="button"
                   onClick={() => {
                     if (!isHackathonStarted) {
-                      toast.info(`Tournament not commenced. Final submissions unlock on ${formattedStartDate || 'hackathon launch'}.`);
+                      toast(`Tournament not commenced. Final submissions unlock on ${formattedStartDate || 'hackathon launch'}.`);
                       return;
                     }
                     setSubmissionForm({

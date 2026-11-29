@@ -276,7 +276,7 @@ export function AdminOperationsDashboard() {
                       Review payments →
                     </Link>
                   ) : (
-                    <span className="font-code-snippet text-[10px] text-success block mt-1">All verified</span>
+                    <span className="font-code-snippet text-[10px] text-success block mt-1">No pending payment reviews</span>
                   )}
                 </div>
 
@@ -323,7 +323,7 @@ export function AdminOperationsDashboard() {
                     </button>
                   )}
 
-                  {h.phase !== 'hacking' && (
+                  {h.phase !== 'hacking' && h.phase !== 'evaluating' && h.phase !== 'concluded' && (
                     <button
                       onClick={() => handleTriggerAction(h.id, `${API_BASE}/hackathons/${h.id}/open-submissions`, 'post', 'Start Hackathon (Hacking Live)')}
                       disabled={actionLoadingId === h.id}

@@ -3,6 +3,7 @@ import { User, Team, Hackathon, Project, ProjectTask, ProblemStatement, Submissi
 import { Mentor, MentorAssignment, MentorSession, Judge, JudgeAssignment, EvaluationCriteria } from './models/tertiary.js';
 import { Notification } from './models/secondary.js';
 import { requireAuth, requireRole } from './middleware/auth.js';
+import { areProblemStatementsReleased } from './services/problemRelease.js';
 
 const id = prefix => `${prefix}-${crypto.randomUUID()}`;
 const activeAssignments = { $nin: ['reassigned', 'cancelled', 'inactive'] };
@@ -23,13 +24,7 @@ async function mentorTeam(user, teamId) {
     if (user.role === 'admin') return team;
     const assignments = await mentorAssignments(user);
     if (assignments.some(a => a.teamId === teamId && a.hackathonId === team.hackathonId)) return team;
-    // Permit access if this mentor has claimed a guidance request for this squad
-    const hasClaimed = await MentorRequest.exists({ teamId, mentorId: user.id });
-    if (hasClaimed) return team;
-    // If no rigid assignments are pre-configured, permit active mentors to assist squads
-    const totalAssignments = await MentorAssignment.countDocuments({ status: activeAssignments });
-    if (totalAssignments === 0) return team;
-    return team;
+    throw fail(403, 'Squad is not assigned to you.');
 }
 async function requestAccess(user, row, staffOnly = false) {
     if (!row) throw fail(404, 'Guidance request not found.');
@@ -108,6 +103,18 @@ async function saveEvaluation(req, res, submissionId) {
 
 export function installRolePortals(app, audit) {
     const staff = roles => [requireAuth, requireRole(roles)];
+    // Portal responses can contain private student, project, submission and
+    // guidance data. Apply the policy before route authentication so rejected
+    // requests are not cached either; public API routes remain unaffected.
+    const privateNoStore = (_req, res, next) => {
+        res.set('Cache-Control', 'private, no-store');
+        next();
+    };
+    for (const path of [
+        '/api/mentor', '/api/judge', '/api/submissions', '/api/evaluations',
+        '/api/admin/mentor-assignments', '/api/admin/judge-assignments',
+        '/api/admin/hackathons'
+    ]) app.use(path, privateNoStore);
     app.use('/api', (req, res, next) => { req.roleAudit = details => audit(req, details); next(); });
     for (const kind of ['mentor', 'judge']) {
         const Model = kind === 'mentor' ? MentorAssignment : JudgeAssignment;
@@ -143,14 +150,24 @@ export function installRolePortals(app, audit) {
     app.get('/api/mentor/dashboard', ...staff(['mentor', 'admin']), wrap(async (req, res) => {
         const assignments = await mentorAssignments(req.user);
         const rawTeams = await Team.find({ id: { $in: assignments.map(a => a.teamId) } }).select('-adminNote').lean();
-        const teams = await Promise.all(rawTeams.filter(t => assignments.some(a => a.teamId === t.id && a.hackathonId === t.hackathonId)).map(async team => ({ ...team,
-            members: await User.find({ id: { $in: team.memberIds } }).select('id name avatarUrl -_id').lean(),
-            hackathon: await Hackathon.findOne({ id: team.hackathonId }).select('id name title submissionDeadline endDate').lean(),
-            problem: await ProblemStatement.findOne({ id: team.problemStatementId }).select('id title description').lean(),
+        const teams = await Promise.all(rawTeams.filter(t => assignments.some(a => a.teamId === t.id && a.hackathonId === t.hackathonId)).map(async team => {
+            const [members, hackathon, candidateProblem] = await Promise.all([
+                User.find({ id: { $in: team.memberIds } }).select('id name avatarUrl -_id').lean(),
+                Hackathon.findOne({ id: team.hackathonId }).select('id name title status isArchived problemRevealMode problemStatementsRevealed startDate submissionDeadline endDate').lean(),
+                ProblemStatement.findOne({ id: team.problemStatementId, isPublished: true, isLocked: { $ne: true } }).select('id title description hackathonId').lean()
+            ]);
+            const problemIsReleased = req.user.role === 'admin' || (candidateProblem && (
+                !candidateProblem.hackathonId || (candidateProblem.hackathonId === team.hackathonId && hackathon && areProblemStatementsReleased(hackathon))
+            ));
+            return { ...team,
+            members,
+            hackathon: hackathon && { id: hackathon.id, name: hackathon.name, title: hackathon.title, submissionDeadline: hackathon.submissionDeadline, endDate: hackathon.endDate },
+            problem: problemIsReleased ? candidateProblem : null,
             project: await Project.findOne({ teamId: team.id, hackathonId: team.hackathonId }).lean(),
-            tasks: await ProjectTask.find({ teamId: team.id }).lean(),
-            submission: await Submission.findOne({ teamId: team.id, hackathonId: team.hackathonId }).sort({ createdAt: -1 }).lean()
-        })));
+            // Tasks follow the event-specific mentor assignment, not merely the reusable team id.
+            tasks: await ProjectTask.find({ teamId: team.id, hackathonId: team.hackathonId }).lean(),
+            submission: await Submission.findOne({ teamId: team.id, hackathonId: team.hackathonId, status: { $in: ['submitted', 'locked'] } }).sort({ submittedAt: -1, createdAt: -1, _id: -1 }).lean()
+        }; }));
         const teamIds = teams.map(t => t.id);
         const requests = await MentorRequest.find({ teamId: { $in: teamIds } }).sort({ createdAt: -1 }).lean();
         const sessions = await MentorSession.find({ mentorId: req.user.id, teamId: { $in: teamIds }, title: { $ne: 'Private mentor note' } }).select('-notes').lean();
@@ -183,6 +200,7 @@ export function installRolePortals(app, audit) {
         const row = await MentorRequest.findOne({ id: req.params.id }).lean();
         const team = await requestAccess(req.user, row, action !== 'reopen');
         const isStaff = ['mentor', 'admin'].includes(req.user.role);
+        if (action === 'accept' && !isStaff) throw fail(403, 'Only an assigned mentor or administrator can claim a guidance request.');
         if (action === 'reopen' && !isStaff && req.user.role !== 'student') throw fail(403, 'Forbidden.');
         if (action !== 'accept' && action !== 'reopen' && row.mentorId !== req.user.id && req.user.role !== 'admin') throw fail(403, 'Only the claiming mentor can respond or resolve.');
         let update;

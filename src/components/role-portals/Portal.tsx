@@ -1,4 +1,4 @@
-import { Link, Navigate } from "@tanstack/react-router";
+import { Link, useNavigate } from "@tanstack/react-router";
 import { useEffect, useState, type ReactNode } from "react";
 import axios from "axios";
 import { useAppStore } from "../../lib/store";
@@ -7,7 +7,7 @@ import { roleHome } from "../../lib/role-home";
 
 export const panel = "border-2 border-black bg-white p-4 sm:p-6 shadow-[4px_4px_0_#000]";
 export const action =
-  "border-2 border-black bg-black text-white px-4 py-2 font-bold text-sm focus-visible:outline-4 focus-visible:outline-electric-blue focus-visible:outline-offset-2 disabled:opacity-50 disabled:cursor-not-allowed hover:bg-electric-blue";
+  "border-2 border-black bg-black text-white px-4 py-2 font-bold text-sm focus-visible:outline-4 focus-visible:outline-electric-blue focus-visible:outline-offset-2 disabled:opacity-50 disabled:cursor-not-allowed transition-[transform,background-color,box-shadow] duration-150 ease-out motion-reduce:transition-none hover:bg-electric-blue hover:-translate-y-0.5 active:translate-y-0 active:scale-[0.98]";
 export const field =
   "w-full min-w-0 border-2 border-black bg-white text-black p-3 focus-visible:outline-4 focus-visible:outline-electric-blue focus-visible:outline-offset-2";
 export const dateText = (value?: string) =>
@@ -17,11 +17,25 @@ export const apiError = (error: unknown) =>
     ? error.response?.data?.message || "Connection failed. Try again."
     : "Something went wrong. Try again.";
 export function SafeLink({ url, children }: { url?: string | undefined; children: ReactNode }) {
-  if (!url || !/^https?:\/\//i.test(url)) return null;
+  if (!url) return null;
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(url);
+  } catch {
+    return null;
+  }
+  if (
+    (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") ||
+    !parsedUrl.hostname ||
+    parsedUrl.username ||
+    parsedUrl.password
+  ) {
+    return null;
+  }
   return (
     <a
       className="underline font-bold break-all focus-visible:outline-4 focus-visible:outline-electric-blue"
-      href={url}
+      href={parsedUrl.href}
       target="_blank"
       rel="noopener noreferrer"
     >
@@ -30,7 +44,8 @@ export function SafeLink({ url, children }: { url?: string | undefined; children
   );
 }
 export function PortalGuard({ role, children }: { role: "mentor" | "judge"; children: ReactNode }) {
-  const { currentUser, isLoaded } = useAppStore();
+  const { currentUser, isLoaded, authError, refetchData } = useAppStore();
+  const navigate = useNavigate();
   const [waitedTooLong, setWaitedTooLong] = useState(false);
 
   useEffect(() => {
@@ -39,7 +54,17 @@ export function PortalGuard({ role, children }: { role: "mentor" | "judge"; chil
       return () => clearTimeout(timer);
     }
     setWaitedTooLong(false);
+    return undefined;
   }, [isLoaded]);
+
+  useEffect(() => {
+    if (!isLoaded) return;
+    if (!currentUser) {
+      if (!authError) navigate({ to: "/login", replace: true });
+    } else if (currentUser.role !== role && currentUser.role !== "admin") {
+      navigate({ to: roleHome(currentUser.role), replace: true });
+    }
+  }, [authError, currentUser?.id, currentUser?.role, isLoaded, navigate, role]);
 
   if (!isLoaded) {
     return (
@@ -73,8 +98,32 @@ export function PortalGuard({ role, children }: { role: "mentor" | "judge"; chil
       </div>
     );
   }
-  if (!currentUser) return <Navigate to="/login" replace />;
-  if (currentUser.role !== role && currentUser.role !== "admin") return <Navigate to={roleHome(currentUser.role)} replace />;
+  if (!currentUser && authError) {
+    return (
+      <div className="min-h-screen bg-[#f2f2f2] flex items-center justify-center p-4">
+        <div role="alert" className="border-4 border-black bg-white p-6 sm:p-8 max-w-md w-full shadow-[8px_8px_0_#000] text-center">
+          <h2 className="text-2xl font-black mb-2">Unable to verify your session</h2>
+          <p className="text-sm font-mono text-gray-700 mb-4">{authError}</p>
+          <div className="flex flex-col gap-3 mt-4">
+            <button
+              type="button"
+              onClick={() => void refetchData()}
+              className="border-2 border-black bg-[#FFD700] hover:bg-black hover:text-white px-4 py-2 font-bold text-sm shadow-[3px_3px_0_#000] transition-all cursor-pointer"
+            >
+              Retry Connection
+            </button>
+            <Link
+              to="/login"
+              className="border-2 border-black bg-white hover:bg-black hover:text-white px-4 py-2 font-bold text-sm shadow-[3px_3px_0_#000] transition-all"
+            >
+              Sign In Again
+            </Link>
+          </div>
+        </div>
+      </div>
+    );
+  }
+  if (!currentUser || (currentUser.role !== role && currentUser.role !== "admin")) return null;
   return children;
 }
 export function Portal({
@@ -113,7 +162,7 @@ export function Portal({
               type="button"
               aria-current={active === tab ? "page" : undefined}
               onClick={() => setActive(tab)}
-              className={`text-left p-3 text-sm font-bold border-2 focus-visible:outline-4 focus-visible:outline-white focus-visible:outline-offset-2 ${active === tab ? (role === "mentor" ? "bg-[#00E676] text-black border-[#00E676]" : "bg-[#FFB703] text-black border-[#FFB703]") : "border-white/40 hover:border-white"}`}
+              className={`text-left p-3 text-sm font-bold border-2 focus-visible:outline-4 focus-visible:outline-white focus-visible:outline-offset-2 transition-[transform,background-color,border-color] duration-150 ease-out motion-reduce:transition-none hover:-translate-y-0.5 active:translate-y-0 active:scale-[0.98] ${active === tab ? (role === "mentor" ? "bg-[#00E676] text-black border-[#00E676]" : "bg-[#FFB703] text-black border-[#FFB703]") : "border-white/40 hover:border-white"}`}
             >
               {tab}
             </button>
@@ -125,6 +174,7 @@ export function Portal({
             Settings
           </Link>
           <button
+            type="button"
             className="p-3 text-left border-2 border-white text-sm font-bold hover:bg-white hover:text-black transition-colors cursor-pointer flex items-center justify-between"
             onClick={logout}
           >

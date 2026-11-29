@@ -3,6 +3,8 @@ import { useEffect, useState } from "react";
 import axios from "axios";
 import { Link } from "@tanstack/react-router";
 import { useAppStore } from "../lib/store";
+import { getRegistrationWindowState, registrationAvailabilityLabel } from "../lib/registrationWindow";
+import { feeBasisLabel, formatHackathonFee, resolveHackathonPricing } from "../lib/hackathonPricing";
 
 export const Route = createFileRoute("/hackathons/")({
     component: HackathonsHubPage,
@@ -94,8 +96,9 @@ function HackathonsHubPage() {
                 ) : (
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                         {events.map((evt, idx) => {
-                            const rawStatus = (evt.status || 'active').toLowerCase();
-                            const isPaid = evt.entryType === 'paid';
+                            const registrationState = getRegistrationWindowState(evt);
+                            const registrationLabel = registrationAvailabilityLabel(registrationState);
+                            const pricing = resolveHackathonPricing(evt);
                             const hasValidDates = evt.startDate && !isNaN(new Date(evt.startDate).getTime());
                             const isJoined = (registrations || []).some((r: any) => r.hackathonId === evt.id || (currentUser?.teamId && r.teamId === currentUser?.teamId && r.hackathonId === evt.id));
 
@@ -107,17 +110,19 @@ function HackathonsHubPage() {
                                         <div className="flex justify-between items-start mb-3 flex-wrap gap-2">
                                             <div className="flex gap-2 items-center flex-wrap">
                                                 <span className={`px-2.5 py-1 font-code-snippet text-[11px] uppercase font-bold brutal-border ${
-                                                    rawStatus === 'registration_open' ? 'bg-electric-blue text-pure-white' :
-                                                    rawStatus === 'active' || rawStatus === 'submission_open' ? 'bg-[#FFD700] text-stark-black' :
-                                                    rawStatus === 'completed' ? 'bg-stark-black text-pure-white' :
+                                                    registrationState === 'open' ? 'bg-electric-blue text-pure-white' :
+                                                    registrationState === 'not_started' ? 'bg-[#FFD700] text-stark-black' :
                                                     'bg-surface-container-high text-stark-black'
                                                 }`}>
-                                                    {rawStatus.replace('_', ' ')}
+                                                    {registrationLabel}
                                                 </span>
                                                 <span className={`px-2 py-0.5 font-bold uppercase text-[10px] brutal-border ${
-                                                    isPaid ? 'bg-amber-400 text-black' : 'bg-emerald-400 text-black'
+                                                    pricing.status === 'paid' ? 'bg-amber-400 text-black' :
+                                                    pricing.status === 'free' ? 'bg-emerald-400 text-black' : 'bg-rose-200 text-black'
                                                 }`}>
-                                                    {isPaid ? `₹${evt.fee || 0} / ${evt.feeBasis === 'per_participant' ? 'MEMBER' : 'SQUAD'}` : 'FREE ENTRY'}
+                                                    {pricing.status === 'paid'
+                                                        ? `${formatHackathonFee(pricing.amount, pricing.currency)} / ${feeBasisLabel(pricing.feeBasis)}`
+                                                        : pricing.status === 'free' ? 'FREE ENTRY' : 'FEE UNAVAILABLE'}
                                                 </span>
                                                 {isJoined && (
                                                     <span className="px-2 py-0.5 bg-emerald-500 text-black font-black uppercase text-[10px] brutal-border flex items-center gap-1 animate-pulse">
@@ -197,7 +202,7 @@ function HackathonsHubPage() {
                                                             : 'bg-stark-black text-pure-white hover:bg-electric-blue'
                                                     }`}
                                                 >
-                                                    {isJoined ? 'MANAGE ENROLLMENT →' : 'ENTER ARENA'}
+                                                    {isJoined ? 'MANAGE ENROLLMENT →' : registrationState === 'open' ? 'ENTER ARENA' : 'VIEW EVENT →'}
                                                 </Link>
                                         )}
                                     </div>

@@ -73,8 +73,11 @@ const announcementSchema = new mongoose.Schema({
     targetAudience: { type: String, enum: ['everyone', 'students', 'judges', 'mentors', 'specific_teams'], default: 'everyone' },
     targetIds: [String],
     isPinned: { type: Boolean, default: false },
+    isActive: { type: Boolean, default: true },
     publishAt: Date,
-    createdBy: String
+    createdBy: String,
+    authorId: String,
+    publishedBy: String
 }, { timestamps: true });
 
 // 19. Calendars / Events
@@ -103,7 +106,7 @@ const certificateSchema = new mongoose.Schema({
     verificationCode: String,
     certificateUrl: String,
     qrCodeUrl: String,
-    status: String,
+    status: { type: String, default: 'valid' },
     issuedAt: Date
 }, { timestamps: true });
 

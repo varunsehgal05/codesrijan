@@ -9,6 +9,12 @@ export const Route = createFileRoute("/admin/announcements")({
     component: AdminAnnouncements,
 });
 
+function formatAnnouncementDate(value?: string | null) {
+    if (!value) return '—';
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? '—' : date.toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata' });
+}
+
 export function AdminAnnouncements() {
     const { hackathons, teams } = useAppStore();
     const safeHackathons = Array.isArray(hackathons) ? hackathons : [];
@@ -226,6 +232,7 @@ export function AdminAnnouncements() {
                                         </span>
                                         {ann.type} {ann.targetId ? `> ${ann.targetId}` : ''}
                                     </div>
+                                    {!ann.targetAudience && <span className="font-label-bold uppercase text-[9px] tracking-wide px-2 py-1 border border-amber-700 bg-amber-100 text-amber-950">Audience unset · hidden publicly</span>}
                                     <div className="flex gap-1.5">
                                         <button onClick={() => { setEditingAnn({ ...ann }); setTargetSearch(ann.targetId || ""); setIsModalOpen(true); }} className="p-1.5 bg-surface-bright border-2 border-stark-black hover:bg-electric-blue hover:text-pure-white transition-colors cursor-pointer" title="Edit broadcast">
                                             <span className="material-symbols-outlined text-[16px]">edit</span>
@@ -241,7 +248,7 @@ export function AdminAnnouncements() {
                             
                             <div className="mt-6 pt-4 border-t-2 border-stark-black flex justify-between items-center">
                                 <div className="font-code-snippet text-[10px] uppercase text-on-surface-variant">
-                                    {new Date(ann.createdAt).toLocaleDateString()}
+                                    {formatAnnouncementDate(ann.createdAt || (ann as any).updatedAt)}
                                 </div>
                                 <button
                                     onClick={() => handleToggleActive(ann.id, ann.isActive)}

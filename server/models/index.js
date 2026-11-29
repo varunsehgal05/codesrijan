@@ -23,11 +23,14 @@ const userSchema = new mongoose.Schema({
 
     // Epic 5 Auth Overhaul
     accountStatus: { type: String, enum: ['pending_verification', 'active', 'suspended', 'disabled'], default: 'pending_verification' },
+    isTest: { type: Boolean, default: false, index: true },
     emailVerified: { type: Boolean, default: false },
     emailVerifiedAt: Date,
     recruitmentStatus: { type: String, enum: ['looking_for_team', 'open_to_invites', 'in_team', 'not_available'], default: 'looking_for_team' },
     lastLoginAt: Date,
     teamId: String, // Quick reference
+    activeRegistrationReservationId: String,
+    activeRegistrationReservationExpiresAt: Date,
     
     // Admin / Staff Assignments (Judges & Mentors)
     assignedHackathons: [String],
@@ -66,7 +69,7 @@ const hackathonSchema = new mongoose.Schema({
     resultDate: Date,
     teamSizeMin: Number,
     teamSizeMax: Number,
-    status: { type: String, enum: ['draft', 'registration_open', 'registration_closed', 'active', 'submission_open', 'evaluation', 'completed', 'cancelled', 'archived'], default: 'draft' },
+    status: { type: String, enum: ['draft', 'registration_open', 'registration_closed', 'active', 'upcoming', 'submission_open', 'evaluation', 'completed', 'cancelled', 'archived'], default: 'draft' },
 
     // Eligibility
     eligibleColleges: [String],
@@ -291,7 +294,9 @@ const submissionSchema = new mongoose.Schema({
     zipUrl: String,
     aiUsage: String,
     futureScope: String,
+    isTest: { type: Boolean, default: false, index: true },
     status: { type: String, enum: ['draft', 'ready', 'submitted', 'locked', 'withdrawn'], default: 'submitted' },
+    submittedAt: Date,
     lockedAt: Date
 }, { timestamps: true });
 
@@ -346,6 +351,7 @@ const certificateSchema = new mongoose.Schema({
     hackathonId: String,
     type: { type: String, enum: ['participation', 'winner', 'runner_up', 'special_mention'], default: 'participation' },
     issuedBy: String,
+    status: { type: String, default: 'valid' },
     issueDate: { type: Date, default: Date.now },
     metadata: Object
 }, { timestamps: true });
@@ -355,6 +361,7 @@ const certificateSchema = new mongoose.Schema({
 const projectTaskSchema = new mongoose.Schema({
     id: { type: String, unique: true },
     teamId: String,
+    hackathonId: String,
     title: String,
     description: String,
     status: { type: String, enum: ['todo', 'in-progress', 'review', 'completed'], default: 'todo' },
@@ -388,6 +395,7 @@ const messageSchema = new mongoose.Schema({
     senderId: String,
     message: String,
     messageType: { type: String, default: 'text' },
+    attachments: { type: [String], default: [] },
     readBy: [String]
 }, { timestamps: true });
 

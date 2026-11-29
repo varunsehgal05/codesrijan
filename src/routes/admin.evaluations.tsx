@@ -13,7 +13,32 @@ function AdminEvaluations() {
   const [error, setError] = useState("");
   const [reopenReason, setReopenReason] = useState("");
   const [reopening, setReopening] = useState(false);
-  const scoreMaximum = (evaluation: any) => (evaluation.rubricSnapshot?.length ? 100 : 50);
+  const scoreMaximum = (evaluation: any): number | null => {
+    if (Array.isArray(evaluation.rubricSnapshot) && evaluation.rubricSnapshot.length > 0) {
+      const criterionWeights = evaluation.rubricSnapshot.map((criterion: any) => ({
+        maxScore: Number(criterion.maxScore),
+        weight: Number(criterion.weight),
+      }));
+      if (
+        criterionWeights.every(
+          (criterion: { maxScore: number; weight: number }) =>
+            Number.isFinite(criterion.maxScore) &&
+            criterion.maxScore > 0 &&
+            Number.isFinite(criterion.weight) &&
+            criterion.weight > 0,
+        ) &&
+        Math.abs(
+          criterionWeights.reduce((sum: number, criterion: { weight: number }) => sum + criterion.weight, 0) -
+            100,
+        ) < 0.001
+      ) {
+        // The scoring API normalizes raw criterion scores by weight, so totalScore is out of 100.
+        return 100;
+      }
+    }
+    const legacyMaximum = Number(evaluation.maxScore ?? evaluation.totalMaxScore);
+    return Number.isFinite(legacyMaximum) && legacyMaximum > 0 ? legacyMaximum : null;
+  };
 
   const fetchEvals = async () => {
     const token = localStorage.getItem("codesrijan_auth_token");
@@ -21,6 +46,7 @@ function AdminEvaluations() {
       const res = await axios.get(`${API_BASE}/evaluations`, {
         headers: { Authorization: `Bearer ${token}` },
       });
+
       setEvaluations(res.data);
       setError("");
       setLoading(false);
@@ -147,7 +173,10 @@ function AdminEvaluations() {
                   <td className="p-4 border-r-2 border-stark-black">
                     <div className="bg-stark-black text-pure-white font-display-sm text-center px-4 py-2 text-xl inline-block brutal-border w-24">
                       {ev.totalScore}
-                      <span className="text-sm opacity-50">/{scoreMaximum(ev)}</span>
+                      {scoreMaximum(ev) !== null && (
+                        <span className="text-sm opacity-50">/{scoreMaximum(ev)}</span>
+                      )}
+                      {scoreMaximum(ev) === null && <span className="text-sm opacity-70"> pts</span>}
                     </div>
                   </td>
                   <td className="p-4 text-center flex justify-center">
@@ -231,12 +260,18 @@ function AdminEvaluations() {
                       </div>
                       <div className="font-display-sm text-2xl text-electric-blue font-bold">
                         {sc.score}
-                        <span className="text-sm text-on-surface-variant">
-                          /
-                          {selectedEval.rubricSnapshot?.find(
+                        {selectedEval.rubricSnapshot?.find(
                             (criterion: any) => criterion.criteriaId === sc.criteriaId,
-                          )?.maxScore ?? 10}
-                        </span>
+                          )?.maxScore != null && (
+                          <span className="text-sm text-on-surface-variant">
+                            /{selectedEval.rubricSnapshot.find(
+                              (criterion: any) => criterion.criteriaId === sc.criteriaId,
+                            ).maxScore}
+                          </span>
+                        )}
+                        {selectedEval.rubricSnapshot?.find(
+                          (criterion: any) => criterion.criteriaId === sc.criteriaId,
+                        )?.maxScore == null && <span className="text-sm"> pts</span>}
                       </div>
                     </div>
                     {sc.comment && (
@@ -255,7 +290,12 @@ function AdminEvaluations() {
                 <div className="font-headline-lg uppercase">TOTAL SCORE</div>
                 <div className="font-display-lg text-5xl">
                   {selectedEval.totalScore}{" "}
-                  <span className="text-xl opacity-70">/ {scoreMaximum(selectedEval)}</span>
+                  {scoreMaximum(selectedEval) !== null && (
+                    <span className="text-xl opacity-70">/ {scoreMaximum(selectedEval)}</span>
+                  )}
+                  {scoreMaximum(selectedEval) === null && (
+                    <span className="text-xl opacity-70"> pts · maximum unavailable</span>
+                  )}
                 </div>
               </div>
               <p role="status">Evaluation status: {selectedEval.status || "submitted"}</p>

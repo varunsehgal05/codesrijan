@@ -3,6 +3,7 @@ import { useState } from "react";
 import axios from "axios";
 import { toast } from "react-hot-toast";
 import { useAppStore } from "../lib/store";
+import { localDateTimeToIso } from "../lib/registrationWindow";
 
 export const Route = createFileRoute("/host-event")({
     component: HostEventPage,
@@ -179,8 +180,8 @@ export function HostEventPage() {
             venue: mode === 'online' ? 'Online Arena' : venue,
             teamSizeMin,
             teamSizeMax,
-            registrationStart: registrationStart || new Date().toISOString(),
-            registrationEnd: registrationEnd || new Date(Date.now() + 86400000 * 14).toISOString(),
+            registrationStart: registrationStart ? localDateTimeToIso(registrationStart) : new Date().toISOString(),
+            registrationEnd: registrationEnd ? localDateTimeToIso(registrationEnd) : new Date(Date.now() + 86400000 * 14).toISOString(),
             startDate: startDate || new Date(Date.now() + 86400000 * 15).toISOString(),
             endDate: endDate || new Date(Date.now() + 86400000 * 17).toISOString(),
             submissionDeadline: submissionDeadline || new Date(Date.now() + 86400000 * 17).toISOString(),
@@ -203,7 +204,8 @@ export function HostEventPage() {
         };
 
         try {
-            const res = await axios.post(`${API_URL}/hackathons`, payload, {
+            const endpoint = token ? `${API_URL}/hackathons` : `${API_URL}/hackathons/host-request`;
+            const res = await axios.post(endpoint, payload, {
                 headers: token ? { Authorization: `Bearer ${token}` } : {}
             });
             toast.success("Hackathon Arena deployed successfully!");
@@ -535,6 +537,7 @@ export function HostEventPage() {
                                     className="w-full bg-surface-container border-2 border-stark-black p-3 text-xs font-bold"
                                 />
                             </div>
+                            <p className="text-[11px] font-mono text-zinc-600 md:col-span-2">Registration times use your device's timezone and are saved as exact instants.</p>
                             <div className="space-y-2">
                                 <label className="text-xs font-black uppercase text-stark-black">Hackathon Kickoff *</label>
                                 <input

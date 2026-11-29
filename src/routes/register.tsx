@@ -1,5 +1,5 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useAppStore } from "../lib/store";
 import { roleHome } from '../lib/role-home';
 
@@ -10,9 +10,10 @@ export const Route = createFileRoute("/register")({
 function RegisterPage() {
     const { register, currentUser } = useAppStore();
     const navigate = useNavigate({ from: "/register" });
+    const registrationStarted = useRef(false);
     
     useEffect(() => {
-        if (currentUser) {
+        if (currentUser && !registrationStarted.current) {
             navigate({ to: roleHome(currentUser.role) });
         }
     }, [currentUser, navigate]);
@@ -64,6 +65,7 @@ function RegisterPage() {
         const fullName = lastName.trim() ? `${name.trim()} ${lastName.trim()}` : name.trim();
         const finalHandle = cleanHandle || fullName.toLowerCase().replace(/\s+/g, '_').replace(/[^a-z0-9_-]/g, '');
 
+        registrationStarted.current = true;
         setLoading(true);
         try {
             const resData = await register({

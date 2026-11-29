@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import axios from "axios";
 import { toast } from "react-hot-toast";
 import { API_BASE, getAuthHeaders } from "../../lib/utils";
@@ -48,6 +48,7 @@ interface Evaluation {
   projectId?: string;
   status: "draft" | "submitted";
   scores: { criteriaId: string; score: number }[];
+  rubricSnapshot?: { criteriaId: string; name: string }[];
   comments?: string;
   strengths?: string;
   improvements?: string;
@@ -77,6 +78,63 @@ interface Dashboard {
   teams: { id: string; name: string }[];
   hackathons: { id: string; name?: string; title?: string; evaluationDeadline?: string }[];
 }
+
+function restoreEvaluationScores(evaluation: Evaluation | undefined, criteria: Criterion[]) {
+  const savedScores = Array.isArray(evaluation?.scores) ? evaluation.scores : [];
+  const snapshot = Array.isArray(evaluation?.rubricSnapshot) ? evaluation.rubricSnapshot : [];
+  const restored = new Map<string, string>();
+  const normalizeName = (name: string) => name.trim().toLocaleLowerCase().replace(/\s+/g, " ");
+  const currentNameCounts = new Map<string, number>();
+  const snapshotNameCounts = new Map<string, number>();
+
+  for (const criterion of criteria) {
+    const name = normalizeName(criterion.name);
+    currentNameCounts.set(name, (currentNameCounts.get(name) ?? 0) + 1);
+  }
+  for (const criterion of snapshot) {
+    const name = normalizeName(criterion.name);
+    snapshotNameCounts.set(name, (snapshotNameCounts.get(name) ?? 0) + 1);
+  }
+
+  const savedScoreIndicesById = new Map<string, number[]>();
+  savedScores.forEach((score, index) => {
+    const indices = savedScoreIndicesById.get(score.criteriaId) ?? [];
+    indices.push(index);
+    savedScoreIndicesById.set(score.criteriaId, indices);
+  });
+  const reservedScoreIndices = new Set<number>();
+  const exactScoreIndexByCriterionId = new Map<string, number>();
+  for (const criterion of criteria) {
+    const matches = savedScoreIndicesById.get(criterion.id) ?? [];
+    const exactIndex = matches.length === 1 ? matches[0] : undefined;
+    if (exactIndex !== undefined) {
+      exactScoreIndexByCriterionId.set(criterion.id, exactIndex);
+      reservedScoreIndices.add(exactIndex);
+    }
+  }
+
+  for (const criterion of criteria) {
+    let savedIndex = exactScoreIndexByCriterionId.get(criterion.id);
+    if (savedIndex === undefined) {
+      const name = normalizeName(criterion.name);
+      if (currentNameCounts.get(name) === 1 && snapshotNameCounts.get(name) === 1) {
+        const oldCriterion = snapshot.find((item) => normalizeName(item.name) === name);
+        const oldScoreIndices = oldCriterion
+          ? savedScoreIndicesById.get(oldCriterion.criteriaId) ?? []
+          : [];
+        const oldScoreIndex = oldScoreIndices.length === 1 ? oldScoreIndices[0] : undefined;
+        if (oldScoreIndex !== undefined && !reservedScoreIndices.has(oldScoreIndex)) {
+          savedIndex = oldScoreIndex;
+          reservedScoreIndices.add(savedIndex);
+        }
+      }
+    }
+    const saved = savedIndex === undefined ? undefined : savedScores[savedIndex];
+    if (saved && Number.isFinite(saved.score)) restored.set(criterion.id, String(saved.score));
+  }
+
+  return Object.fromEntries(restored);
+}
 const tabs = [
   "Overview",
   "Assigned Submissions",
@@ -100,67 +158,8 @@ export function JudgePortal() {
       const response = await axios.get<Dashboard>(`${API_BASE}/judge/dashboard`, getAuthHeaders());
       setData(response.data);
     } catch (e: any) {
-      // Resilient fallback: assemble dashboard from available live endpoints
-      try {
-        const [subRes, evalRes, teamRes, hackRes] = await Promise.allSettled([
-          axios.get(`${API_BASE}/submissions`, getAuthHeaders()),
-          axios.get(`${API_BASE}/evaluations`, getAuthHeaders()),
-          axios.get(`${API_BASE}/teams`, getAuthHeaders()),
-          axios.get(`${API_BASE}/hackathons`, getAuthHeaders())
-        ]);
-        let rawSubs: any[] = subRes.status === 'fulfilled' && Array.isArray(subRes.value.data) ? subRes.value.data : [];
-        const evaluations: Evaluation[] = evalRes.status === 'fulfilled' && Array.isArray(evalRes.value.data) ? evalRes.value.data : [];
-        const rawTeams = teamRes.status === 'fulfilled' && Array.isArray(teamRes.value.data) ? teamRes.value.data : [];
-        const rawHacks = hackRes.status === 'fulfilled' && Array.isArray(hackRes.value.data) ? hackRes.value.data : [];
-
-        // If rawSubs is empty, harvest any teams marked submitted
-        if (rawSubs.length === 0) {
-          rawSubs = rawTeams.filter((t: any) => t.isSubmitted || t.status === 'submitted');
-        }
-
-        const teamMap = new Map(rawTeams.map((t: any) => [t.id, t.name]));
-
-        const submissions: Submission[] = rawSubs.map((s: any) => ({
-          id: s.id,
-          teamId: s.teamId || s.id,
-          hackathonId: s.hackathonId || '',
-          projectId: s.projectId || s.id,
-          projectTitle: (s.projectTitle && s.projectTitle !== 'Untitled submission' ? s.projectTitle : '') || s.name || teamMap.get(s.teamId || s.id) || 'Submitted Project Payload',
-          description: s.description || 'Squad project submission ready for evaluation review.',
-          githubUrl: s.githubUrl || s.repositoryUrl || '',
-          liveDemoUrl: s.liveDemoUrl || s.demoUrl || '',
-          figmaUrl: s.figmaUrl || '',
-          demoVideoUrl: s.demoVideoUrl || '',
-          technologies: s.technologies || ['Fullstack'],
-          createdAt: s.createdAt || new Date().toISOString(),
-          status: s.status || 'submitted'
-        }));
-
-        const assignments: Assignment[] = submissions.map((s: any) => ({
-          id: `ja-${s.id || s.projectId || s.teamId}`,
-          projectId: s.projectId || s.teamId,
-          hackathonId: s.hackathonId,
-          status: 'assigned'
-        }));
-
-        setData({
-          submissions: Array.isArray(submissions) ? submissions : [],
-          assignments: Array.isArray(assignments) ? assignments : [],
-          evaluations: Array.isArray(evaluations) ? evaluations : [],
-          teams: Array.isArray(rawTeams) ? rawTeams.filter(Boolean).map((t: any) => ({ id: t.id, name: t.name })) : [],
-          hackathons: Array.isArray(rawHacks) ? rawHacks.filter(Boolean).map((h: any) => ({ id: h.id, name: h.name || h.title, title: h.title, evaluationDeadline: h.evaluationDeadline })) : []
-        });
-        setError("");
-      } catch (fallbackErr) {
-        setData({
-          submissions: [],
-          assignments: [],
-          evaluations: [],
-          teams: [],
-          hackathons: []
-        });
-        setError("");
-      }
+      setData(null);
+      setError(apiError(e));
     } finally {
       setLoading(false);
     }
@@ -168,18 +167,90 @@ export function JudgePortal() {
   useEffect(() => {
     void load();
   }, []);
-  const evaluationFor = (submission: Submission) =>
-    data?.evaluations.find(
-      (e) =>
-        (e.submissionId && submission.id && e.submissionId === submission.id) ||
-        (e.teamId && submission.teamId && e.teamId === submission.teamId) ||
-        (e.projectId && submission.projectId && e.projectId === submission.projectId) ||
-        (e.assignmentId &&
-          e.assignmentId ===
-            data.assignments.find(
-              (a) => Boolean(submission.projectId) && a.projectId === submission.projectId && a.hackathonId === submission.hackathonId,
-            )?.id)
-    );
+  const evaluationIndexes = useMemo(() => {
+    if (!data) return null;
+
+    const key = (eventId: string, entityId: string) => `${eventId}\u0000${entityId}`;
+    const assignmentById = new Map(data.assignments.map((assignment) => [assignment.id, assignment]));
+    const assignmentByProjectEvent = new Map<string, Assignment>();
+    for (const assignment of data.assignments) {
+      const assignmentKey = key(assignment.hackathonId, assignment.projectId);
+      if (!assignmentByProjectEvent.has(assignmentKey)) {
+        assignmentByProjectEvent.set(assignmentKey, assignment);
+      }
+    }
+    const evaluationBySubmission = new Map<string, Evaluation>();
+    const evaluationBySubmissionEvent = new Map<string, Evaluation>();
+    const evaluationByAssignment = new Map<string, Evaluation>();
+    const evaluationByTeamEvent = new Map<string, Evaluation>();
+    const evaluationByProjectEvent = new Map<string, Evaluation>();
+    const evaluationOrder = new Map<Evaluation, number>();
+
+    data.evaluations.forEach((evaluation, index) => {
+      evaluationOrder.set(evaluation, index);
+      const assignment = assignmentById.get(evaluation.assignmentId);
+      if (evaluation.submissionId) {
+        const exactIndex = assignment
+          ? evaluationBySubmissionEvent
+          : evaluationBySubmission;
+        const exactKey = assignment
+          ? key(assignment.hackathonId, evaluation.submissionId)
+          : evaluation.submissionId;
+        if (!exactIndex.has(exactKey)) exactIndex.set(exactKey, evaluation);
+      }
+      if (!assignment) return;
+      if (!evaluationByAssignment.has(assignment.id)) evaluationByAssignment.set(assignment.id, evaluation);
+      if (evaluation.teamId) {
+        const teamKey = key(assignment.hackathonId, evaluation.teamId);
+        if (!evaluationByTeamEvent.has(teamKey)) evaluationByTeamEvent.set(teamKey, evaluation);
+      }
+      if (evaluation.projectId) {
+        const projectKey = key(assignment.hackathonId, evaluation.projectId);
+        if (!evaluationByProjectEvent.has(projectKey)) evaluationByProjectEvent.set(projectKey, evaluation);
+      }
+    });
+
+    return {
+      key,
+      assignmentByProjectEvent,
+      evaluationBySubmission,
+      evaluationBySubmissionEvent,
+      evaluationByAssignment,
+      evaluationByTeamEvent,
+      evaluationByProjectEvent,
+      evaluationOrder,
+    };
+  }, [data]);
+  const evaluationFor = (submission: Submission) => {
+    if (!evaluationIndexes) return undefined;
+    const eventId = submission.hackathonId;
+    const submissionAssignment = submission.projectId
+      ? evaluationIndexes.assignmentByProjectEvent.get(
+          evaluationIndexes.key(eventId, submission.projectId),
+        )
+      : undefined;
+    const candidates = [
+      evaluationIndexes.evaluationBySubmission.get(submission.id),
+      evaluationIndexes.evaluationBySubmissionEvent.get(
+        evaluationIndexes.key(eventId, submission.id),
+      ),
+      submission.teamId
+        ? evaluationIndexes.evaluationByTeamEvent.get(evaluationIndexes.key(eventId, submission.teamId))
+        : undefined,
+      submission.projectId
+        ? evaluationIndexes.evaluationByProjectEvent.get(evaluationIndexes.key(eventId, submission.projectId))
+        : undefined,
+      submissionAssignment
+        ? evaluationIndexes.evaluationByAssignment.get(submissionAssignment.id)
+        : undefined,
+    ];
+    return candidates
+      .filter((candidate): candidate is Evaluation => candidate !== undefined)
+      .sort(
+        (first, second) =>
+          evaluationIndexes.evaluationOrder.get(first)! - evaluationIndexes.evaluationOrder.get(second)!,
+      )[0];
+  };
   const submissions =
     data?.submissions.filter((s) =>
       tab === "Pending Evaluations"
@@ -356,7 +427,11 @@ function EvaluationWorkspace({ submissionId, back }: { submissionId: string; bac
     [busy, setBusy] = useState(false),
     [saved, setSaved] = useState(""),
     [confirm, setConfirm] = useState(false),
-    [dirty, setDirty] = useState(false);
+    [dirty, setDirty] = useState(false),
+    [showLeaveConfirm, setShowLeaveConfirm] = useState(false);
+  const stayEditingRef = useRef<HTMLButtonElement>(null);
+  const discardChangesRef = useRef<HTMLButtonElement>(null);
+  const restoreFocusRef = useRef<HTMLElement | null>(null);
   const [scores, setScores] = useState<Record<string, string>>({}),
     [comments, setComments] = useState(""),
     [strengths, setStrengths] = useState(""),
@@ -372,72 +447,14 @@ function EvaluationWorkspace({ submissionId, back }: { submissionId: string; bac
       const d = response.data;
       d.rubric.criteria = d.rubric.criteria.map((c) => ({ ...c, minScore: c.minScore ?? 0 }));
       setDetail(d);
-      setScores(
-        Object.fromEntries(d.evaluation?.scores.map((s) => [s.criteriaId, String(s.score)]) || []),
-      );
+      setScores(restoreEvaluationScores(d.evaluation, d.rubric.criteria));
       setComments(d.evaluation?.comments || "");
       setStrengths(d.evaluation?.strengths || "");
       setImprovements(d.evaluation?.improvements || "");
       setDirty(false);
     } catch (e) {
-      // Resilient fallback: assemble details from live endpoints
-      try {
-        const [subRes, evalRes, teamRes] = await Promise.allSettled([
-          axios.get(`${API_BASE}/submissions`, getAuthHeaders()),
-          axios.get(`${API_BASE}/evaluations`, getAuthHeaders()),
-          axios.get(`${API_BASE}/teams`, getAuthHeaders())
-        ]);
-        const submissions: Submission[] = subRes.status === 'fulfilled' && Array.isArray(subRes.value.data) ? subRes.value.data : [];
-        const evaluations: Evaluation[] = evalRes.status === 'fulfilled' && Array.isArray(evalRes.value.data) ? evalRes.value.data : [];
-        const teams = teamRes.status === 'fulfilled' && Array.isArray(teamRes.value.data) ? teamRes.value.data : [];
-
-        const sub = submissions.find(s => s.id === submissionId || s.projectId === submissionId || s.teamId === submissionId);
-        if (!sub) throw new Error("Assigned submission payload not found.");
-
-        const team = teams.find((t: any) => t.id === sub.teamId);
-        const ev = evaluations.find(e => 
-          (Boolean(sub.id) && Boolean(e.submissionId) && e.submissionId === sub.id) || 
-          (Boolean(sub.teamId) && Boolean(e.teamId) && e.teamId === sub.teamId) ||
-          (Boolean(sub.projectId) && Boolean(e.projectId) && e.projectId === sub.projectId)
-        );
-
-        const defaultCriteria: Criterion[] = [
-          { id: "crit-exec", name: "Technical Execution & Architecture", minScore: 0, maxScore: 30, weight: 30, description: "Code quality, stability, test coverage." },
-          { id: "crit-innov", name: "Innovation & Creativity", minScore: 0, maxScore: 30, weight: 30, description: "Novelty of approach." },
-          { id: "crit-impact", name: "Practical Impact & Usability", minScore: 0, maxScore: 20, weight: 20, description: "Real-world utility." },
-          { id: "crit-pres", name: "Presentation & Delivery", minScore: 0, maxScore: 20, weight: 20, description: "Clarity of demo and docs." }
-        ];
-
-        const synthesized: Detail = {
-          submission: {
-            ...sub,
-            projectTitle: sub.projectTitle && sub.projectTitle.trim() && sub.projectTitle !== "Untitled submission" ? sub.projectTitle : (team ? `${team.name} Project Payload` : "Assigned Submission")
-          },
-          assignment: {
-            id: `ja-${sub.id}`,
-            projectId: sub.projectId || sub.teamId,
-            hackathonId: sub.hackathonId,
-            status: 'assigned'
-          },
-          rubric: {
-            criteria: defaultCriteria,
-            roundingDecimals: 2,
-            mandatoryFeedback: false
-          },
-          evaluation: ev
-        };
-
-        setDetail(synthesized);
-        setScores(
-          Object.fromEntries(ev?.scores?.map((s) => [s.criteriaId, String(s.score)]) || [])
-        );
-        setComments(ev?.comments || "");
-        setStrengths(ev?.strengths || "");
-        setImprovements(ev?.improvements || "");
-        setDirty(false);
-      } catch (fallbackErr) {
-        setError(apiError(e));
-      }
+      setDetail(null);
+      setError(apiError(e));
     } finally {
       setLoading(false);
     }
@@ -455,6 +472,36 @@ function EvaluationWorkspace({ submissionId, back }: { submissionId: string; bac
     window.addEventListener("beforeunload", warn);
     return () => window.removeEventListener("beforeunload", warn);
   }, [dirty]);
+  useEffect(() => {
+    if (!showLeaveConfirm) return;
+
+    const previousFocus = restoreFocusRef.current;
+    stayEditingRef.current?.focus();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setShowLeaveConfirm(false);
+        return;
+      }
+      if (event.key !== "Tab") return;
+
+      const first = stayEditingRef.current;
+      const last = discardChangesRef.current;
+      if (!first || !last) return;
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      if (previousFocus?.isConnected) previousFocus.focus();
+    };
+  }, [showLeaveConfirm]);
   if (loading)
     return (
       <p role="status" className={panel}>
@@ -503,6 +550,7 @@ function EvaluationWorkspace({ submissionId, back }: { submissionId: string; bac
         Number(scores[c.id]) > c.maxScore),
   );
   const missingScore = criteria.some((c) => scores[c.id] === undefined || scores[c.id] === "");
+  const savedScoresIncomplete = Boolean(detail.evaluation) && missingScore;
   const total = criteria
     .reduce(
       (sum, c) =>
@@ -623,11 +671,55 @@ function EvaluationWorkspace({ submissionId, back }: { submissionId: string; bac
       <button
         className={action}
         onClick={() => {
-          if (!dirty || window.confirm("Leave without saving your changes?")) back();
+          if (!dirty) {
+            back();
+            return;
+          }
+          restoreFocusRef.current = document.activeElement instanceof HTMLElement
+            ? document.activeElement
+            : null;
+          setShowLeaveConfirm(true);
         }}
       >
         ← Assigned submissions
       </button>
+      {showLeaveConfirm && (
+        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/70 p-4">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="judge-leave-confirm-title"
+            aria-describedby="judge-leave-confirm-description"
+            className="w-full max-w-lg border-4 border-black bg-white p-6 text-black shadow-[8px_8px_0px_0px_rgba(0,0,0,1)]"
+          >
+            <h2 id="judge-leave-confirm-title" className="text-2xl font-black">
+              Leave without saving?
+            </h2>
+            <p id="judge-leave-confirm-description" className="mt-3">
+              Your score and feedback changes will be discarded.
+            </p>
+            <div className="mt-6 flex flex-wrap justify-end gap-3">
+              <button
+                ref={stayEditingRef}
+                className={action}
+                onClick={() => setShowLeaveConfirm(false)}
+              >
+                Keep editing
+              </button>
+              <button
+                ref={discardChangesRef}
+                className={`${action} !bg-[#FFB703] !text-black`}
+                onClick={() => {
+                  setShowLeaveConfirm(false);
+                  back();
+                }}
+              >
+                Discard changes and return
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       <article className={panel}>
         <p className="font-mono text-xs break-all">
           {s.id} · Submission {s.status}
@@ -679,6 +771,13 @@ function EvaluationWorkspace({ submissionId, back }: { submissionId: string; bac
         {saved && (
           <p role="status" className="p-3 border-2 border-black bg-[#00E676] mb-4">
             {saved}
+          </p>
+        )}
+        {savedScoresIncomplete && (
+          <p role="alert" className={`${panel} mb-4 border-red-700 text-red-900`}>
+            This saved evaluation is missing one or more restorable rubric scores. Its saved total
+            cannot be used to reconstruct individual scores. Complete and verify every score before
+            saving, or ask the event administrator to review the record.
           </p>
         )}
         <form
@@ -760,7 +859,13 @@ function EvaluationWorkspace({ submissionId, back }: { submissionId: string; bac
           </fieldset>
           <p aria-live="polite" className="text-2xl font-black my-5">
             {locked ? "Final score" : "Weighted total"}:{" "}
-            {locked ? detail.evaluation?.totalScore : invalidScore ? "Invalid score" : total} / 100
+            {locked
+              ? detail.evaluation?.totalScore
+              : savedScoresIncomplete
+                ? "Saved score details unavailable"
+                : invalidScore
+                  ? "Invalid score"
+                  : total} / 100
           </p>
           {!locked && (
             <>
@@ -781,7 +886,7 @@ function EvaluationWorkspace({ submissionId, back }: { submissionId: string; bac
                 <button
                   className={action}
                   type="button"
-                  disabled={busy || invalidScore}
+                  disabled={busy || invalidScore || (savedScoresIncomplete && missingScore)}
                   onClick={() => save("draft")}
                 >
                   {busy ? "Saving…" : "Save draft"}

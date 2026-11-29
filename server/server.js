@@ -123,7 +123,7 @@ io.on('connection', (socket) => {
         if (!user) return false;
         const conv = await Conversation.findOne({ id: conversationId });
         if (!conv) return false;
-        return user.role === 'admin' || conv.participantIds?.includes(user.id) || !!(conv.teamId && await Team.exists({ id: conv.teamId, memberIds: user.id }));
+        return canAccessConversation(user, conv);
     };
     socket.on('conversation:join', async (conversationId, ack) => {
         try { const allowed = await authorize(conversationId); if (allowed) await socket.join(conversationId); if (typeof ack === 'function') ack({ allowed: !!allowed }); } catch { if (typeof ack === 'function') ack({ allowed: false }); }
@@ -167,12 +167,97 @@ import { FAQ, Gallery, MentorSession, MentorAssignment, JudgeAssignment, Evaluat
 import { installRolePortals } from './role-portals.js';
 import { Session, EmailVerification, PasswordResetToken, SecurityEvent } from './models/auth.js';
 import { requireAuth, requireRole, resolveOptionalUser } from './middleware/auth.js';
-import { sendVerificationEmail, sendWelcomeEmail, sendPasswordResetEmail, sendPaymentReviewNotification, sendPaymentRejectionEmail, sendPaymentApprovalEmail, sendTeammateJoinedEmail, sendTeamLeaderNewMemberEmail, sendRoleAssignmentEmail } from './services/email.js';
+import { sendVerificationEmail, sendWelcomeEmail, sendPasswordResetEmail, sendPaymentReviewNotification, sendPaymentRejectionEmail, sendPaymentApprovalEmail, sendTeammateJoinedEmail, sendTeamLeaderNewMemberEmail, sendRoleAssignmentEmail, sendHostEventNotificationEmail } from './services/email.js';
 import { validatePaymentProofFile, uploadProofToGridFS, deleteGridFSProof, getGridFSProofStream, getStorageStats } from './services/storage.js';
+import { createCertificateVerificationRateLimiter } from './services/certificateRateLimit.js';
+import { validateCertificateFileData } from './services/certificateFile.js';
+import { areProblemStatementsReleased } from './services/problemRelease.js';
+export { areProblemStatementsReleased } from './services/problemRelease.js';
 import { handleAIChat, handleAIFallback } from './services/srijanbot.js';
 import { detectProhibitedContent, handleContentModerationIncident } from './services/moderation.js';
 
+async function getQaDataAncestry() {
+    const events = await Hackathon.find({ $or: [{ isTest: true }, { id: { $regex: /^qa[-_]/i } }] }).select('id _id').lean();
+    const eventIds = events.map(event => event.id).filter(Boolean);
+    const eventRefs = [...eventIds, ...events.map(event => event._id).filter(Boolean)];
+    const eventReferenceFilter = eventRefs.length ? { $in: eventRefs } : { $in: [] };
+    const [teamIds, projectIds, registrationIds] = await Promise.all([
+        Team.collection.distinct('id', { $or: [
+            { isTest: true }, { id: /^(team-test-|qa[-_])/i },
+            { hackathonId: eventReferenceFilter }, { lockedForHackathonId: eventReferenceFilter },
+            { hackathonId: /^qa[-_]/i }, { lockedForHackathonId: /^qa[-_]/i }
+        ] }),
+        Project.collection.distinct('id', { $or: [{ hackathonId: eventReferenceFilter }, { hackathonId: /^qa[-_]/i }, { id: /^(project-test-|qa[-_])/i }] }),
+        Registration.collection.distinct('id', { $or: [{ isTest: true }, { hackathonId: eventReferenceFilter }, { hackathonId: /^qa[-_]/i }, { id: /^qa[-_]/i }] })
+    ]);
+    const allTestTeamIds = [...new Set(teamIds.filter(Boolean).map(String))];
+    const submissionIds = await Submission.collection.distinct('id', { $or: [
+        { isTest: true }, { hackathonId: eventReferenceFilter }, { hackathonId: /^qa[-_]/i },
+        ...(allTestTeamIds.length ? [{ teamId: { $in: allTestTeamIds } }] : [])
+    ] });
+    return { eventIds, eventRefs, teamIds: allTestTeamIds, projectIds, registrationIds, submissionIds };
+}
+
 const MONGO_URI = process.env.MONGO_URI;
+
+async function reserveUserTeam(userId, teamId, session) {
+    const now = new Date();
+    return User.updateOne({
+        id: userId,
+        $and: [
+            { $or: [{ teamId: { $exists: false } }, { teamId: null }, { teamId: '' }] },
+            { $or: [
+                { activeRegistrationReservationExpiresAt: { $exists: false } },
+                { activeRegistrationReservationExpiresAt: null },
+                { activeRegistrationReservationExpiresAt: { $lte: now } }
+            ] }
+        ]
+    }, { $set: { teamId } }, session ? { session } : {});
+}
+
+function isMongoTransactionUnavailable(error) {
+    return error?.code === 20 || error?.code === 303 || error?.codeName === 'TransactionNumbersNotSupported' || /transaction numbers are only allowed/i.test(error?.message || '');
+}
+
+async function canAccessConversation(user, conversation) {
+    if (!user || !conversation) return false;
+    if (user.role === 'admin') return true;
+    if (conversation.type === 'support') {
+        const ticket = await SupportTicket.findOne({ conversationId: conversation.id }).select('userId').lean();
+        return ticket ? ticket.userId === user.id : Boolean(conversation.participantIds?.includes(user.id));
+    }
+    if (conversation.type === 'team' && conversation.teamId) {
+        return Boolean(await Team.exists({ id: conversation.teamId, memberIds: user.id }));
+    }
+    if (conversation.participantIds?.includes(user.id)) return true;
+    return Boolean(conversation.teamId && await Team.exists({ id: conversation.teamId, memberIds: user.id }));
+}
+
+async function evictTeamMemberFromChat(userId, teamId) {
+    const conversations = await Conversation.find({ teamId, type: 'team' }).select('id').lean();
+    await Promise.all(conversations.map(conversation => io.in(`user:${userId}`).socketsLeave(conversation.id)));
+}
+
+function disconnectUserSockets(userId) {
+    if (userId) return io.in(`user:${userId}`).disconnectSockets(true);
+}
+
+function validateConversationAttachments(value) {
+    if (value === undefined) return { valid: true, attachments: [] };
+    if (!Array.isArray(value) || value.length > 5) return { valid: false };
+    const attachments = [];
+    for (const entry of value) {
+        if (typeof entry !== 'string' || !entry.trim() || entry.length > 2048) return { valid: false };
+        try {
+            const url = new URL(entry.trim());
+            if (url.protocol !== 'https:' || !url.hostname || url.username || url.password) return { valid: false };
+            attachments.push(url.href);
+        } catch {
+            return { valid: false };
+        }
+    }
+    return { valid: true, attachments };
+}
 
 /**
  * Immutable server-side audit logging helper for administrative actions (Feature 7).
@@ -214,7 +299,7 @@ const connectMongo = async () => {
 };
 
 connectMongo().then(async () => {
-    console.log('MongoDB Connected to keyspace codesrijan');
+    console.log('MongoDB Connected to keyspace', mongoose.connection.name);
     // Seed only absent accounts with explicitly configured credentials.
     for (const account of [
         { email: 'admin@codesrijan.com', id: 'root-admin-01', name: 'CodeSrijan Administrator', role: 'admin', password: process.env.SEED_ADMIN_PASSWORD || 'AdminPassword2026!' },
@@ -551,6 +636,15 @@ app.put('/api/users/profile', requireAuth, async (req, res) => {
             phone, mobile, recruitmentStatus
         } = req.body;
 
+        for (const [field, value] of [['GitHub', req.body.github], ['LinkedIn', req.body.linkedin], ['Portfolio', req.body.portfolio]]) {
+            if (typeof value !== 'string' || !value.trim()) continue;
+            let parsed;
+            try { parsed = new URL(value.trim()); } catch { return res.status(400).json({ message: `${field} URL must be a valid absolute HTTP or HTTPS URL.` }); }
+            if (!['http:', 'https:'].includes(parsed.protocol) || !parsed.hostname || parsed.username || parsed.password) {
+                return res.status(400).json({ message: `${field} URL must be a valid absolute HTTP or HTTPS URL.` });
+            }
+        }
+
         const updateFields = {};
         if (typeof name === 'string' && name.trim()) updateFields.name = name.trim();
         if (typeof handle === 'string' && handle.trim()) {
@@ -762,6 +856,7 @@ app.get('/api/auth/me', requireAuth, (req, res) => {
 app.post('/api/auth/sessions/revoke', requireAuth, async (req, res) => {
     try {
         await Session.updateMany({ userId: req.user.id }, { revokedAt: new Date() });
+        await disconnectUserSockets(req.user.id);
         res.json({ message: "All sessions terminated. Identity sealed." });
     } catch (e) {
         res.status(500).json({ message: "Failed to revoke sessions." });
@@ -851,6 +946,7 @@ app.post('/api/auth/reset-password', async (req, res) => {
 
         // Revoke all existing sessions for security
         await Session.updateMany({ userId, revokedAt: null }, { revokedAt: new Date() });
+        await disconnectUserSockets(userId);
 
         res.json({ message: "Password updated successfully. All previous sessions revoked." });
     } catch (e) {
@@ -860,8 +956,147 @@ app.post('/api/auth/reset-password', async (req, res) => {
 });
 
 // HACKATHONS (Public Catalog + Authenticated Admin Access)
+export function registrationWindowState(startValue, endValue, now = new Date()) {
+    if (startValue === undefined || startValue === null || endValue === undefined || endValue === null) return 'invalid';
+    const start = new Date(startValue);
+    const end = new Date(endValue);
+    if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime()) || start > end) return 'invalid';
+    if (now < start) return 'not_started';
+    if (now >= end) return 'closed';
+    return 'open';
+}
+
+export function hackathonRegistrationState(hackathon, now = new Date()) {
+    if (!hackathon) return 'invalid';
+    const status = typeof hackathon.status === 'string' ? hackathon.status.toLowerCase().trim() : '';
+    const isLegacyDemo = hackathon.id === 'hack-demo-2';
+    const eventEnd = hackathon.endDate == null ? null : new Date(hackathon.endDate);
+    if (eventEnd && Number.isFinite(eventEnd.getTime()) && now >= eventEnd) return 'closed';
+    if (!isLegacyDemo && !['registration_open', 'active', 'upcoming'].includes(status)) return 'status_closed';
+    return isLegacyDemo
+        ? registrationWindowState(new Date(0), new Date('2100-01-01T00:00:00.000Z'), now)
+        : registrationWindowState(hackathon.registrationStart, hackathon.registrationEnd, now);
+}
+
+export function hackathonLifecycleState(hackathon, now = new Date()) {
+    if (!hackathon) return 'invalid';
+    const status = typeof hackathon.status === 'string' ? hackathon.status.toLowerCase().trim() : '';
+    if (hackathon.isArchived === true || status === 'archived') return 'archived';
+    if (status === 'draft') return 'draft';
+    if (status === 'cancelled' || status === 'canceled') return 'cancelled';
+    if (status === 'completed') return 'completed';
+
+    const start = hackathon.startDate == null ? null : new Date(hackathon.startDate);
+    const end = hackathon.endDate == null ? null : new Date(hackathon.endDate);
+    const startTime = start && Number.isFinite(start.getTime()) ? start.getTime() : null;
+    const endTime = end && Number.isFinite(end.getTime()) ? end.getTime() : null;
+    const nowTime = now instanceof Date ? now.getTime() : new Date(now).getTime();
+    if (!Number.isFinite(nowTime) || startTime === null || endTime === null || endTime <= startTime) return 'invalid';
+    if (endTime !== null && nowTime >= endTime) return 'completed';
+    if (startTime !== null && nowTime >= startTime) return 'in_progress';
+    return 'upcoming';
+}
+
+export function hackathonOperationsPhase(hackathon, now = new Date()) {
+    if (!hackathon) return 'invalid';
+    const nowTime = now instanceof Date ? now.getTime() : new Date(now).getTime();
+    if (!Number.isFinite(nowTime)) return 'invalid';
+
+    const endDate = hackathon.endDate == null ? null : new Date(hackathon.endDate);
+    const endTime = endDate && Number.isFinite(endDate.getTime()) ? endDate.getTime() : null;
+    if (endTime !== null && nowTime >= endTime) return 'concluded';
+
+    const submissionDeadline = hackathon.submissionDeadline == null ? null : new Date(hackathon.submissionDeadline);
+    const submissionTime = submissionDeadline && Number.isFinite(submissionDeadline.getTime()) ? submissionDeadline.getTime() : null;
+    if (submissionTime !== null && nowTime >= submissionTime) return 'evaluating';
+
+    const startDate = hackathon.startDate == null ? null : new Date(hackathon.startDate);
+    const startTime = startDate && Number.isFinite(startDate.getTime()) ? startDate.getTime() : null;
+    if (startTime !== null && nowTime >= startTime) return 'hacking';
+
+    const registrationDeadlineValue = hackathon.registrationEnd ?? hackathon.registrationDeadline;
+    const registrationDeadline = registrationDeadlineValue == null ? null : new Date(registrationDeadlineValue);
+    const registrationTime = registrationDeadline && Number.isFinite(registrationDeadline.getTime()) ? registrationDeadline.getTime() : null;
+    if (registrationTime !== null && nowTime >= registrationTime) return 'registration_closed';
+
+    return 'registration_open';
+}
+
+export function hackathonRegistrationCutoff(hackathon) {
+    if (!hackathon) return null;
+    const registrationEnd = hackathon.registrationEnd == null ? null : new Date(hackathon.registrationEnd);
+    const eventEnd = hackathon.endDate == null ? null : new Date(hackathon.endDate);
+    const registrationEndTime = registrationEnd && Number.isFinite(registrationEnd.getTime()) ? registrationEnd.getTime() : null;
+    const eventEndTime = eventEnd && Number.isFinite(eventEnd.getTime()) ? eventEnd.getTime() : null;
+    if (registrationEndTime === null) return eventEndTime === null ? null : new Date(eventEndTime);
+    if (eventEndTime === null) return new Date(registrationEndTime);
+    return new Date(Math.min(registrationEndTime, eventEndTime));
+}
+
+async function getPublicProblemStatements(query = {}) {
+    const problems = await ProblemStatement.find({
+        ...query,
+        isPublished: true,
+        isLocked: { $ne: true }
+    }).lean();
+    const eventIds = [...new Set(problems.map(problem => problem.hackathonId).filter(Boolean))];
+    const events = eventIds.length
+        ? await Hackathon.find({ id: { $in: eventIds } }).select('id status isArchived problemRevealMode problemStatementsRevealed startDate').lean()
+        : [];
+    const releasedEventIds = new Set(events.filter(event => areProblemStatementsReleased(event)).map(event => event.id));
+    return problems.filter(problem => !problem.hackathonId || releasedEventIds.has(problem.hackathonId));
+}
+
+export function resolveRegistrationPricing(hackathon) {
+    const fee = hackathon?.fee;
+    const entryType = hackathon?.entryType;
+    const feeBasis = hackathon?.feeBasis || 'per_team';
+    const currency = hackathon?.currency || 'INR';
+    if (typeof fee !== 'number' || !Number.isFinite(fee) || fee < 0) {
+        return { status: 'unavailable', reason: 'fee_missing_or_invalid' };
+    }
+    if (fee === 0) {
+        return entryType === 'free'
+            ? { status: 'free', amount: 0, feeBasis, currency }
+            : { status: 'unavailable', reason: 'zero_fee_requires_explicit_free_type' };
+    }
+    if (entryType != null && !['paid', 'free'].includes(entryType)) {
+        return { status: 'unavailable', reason: 'entry_type_invalid' };
+    }
+    if (currency !== 'INR') return { status: 'unavailable', reason: 'currency_missing_or_unsupported' };
+    if (!['per_team', 'per_participant'].includes(feeBasis)) {
+        return { status: 'unavailable', reason: 'fee_basis_missing_or_invalid' };
+    }
+    return { status: 'paid', amount: fee, feeBasis, currency };
+}
+
+const PUBLIC_HACKATHON_FIELDS = [
+    'id', 'name', 'slug', 'description', 'theme', 'banner', 'bannerUrl', 'logo', 'venue',
+    'startDate', 'endDate', 'registrationStart', 'registrationEnd', 'submissionDeadline',
+    'teamSizeMin', 'teamSizeMax', 'status', 'entryType', 'participationType', 'fee',
+    'feeBasis', 'currency', 'upiId', 'payeeName', 'qrImageUrl', 'paymentInstructions',
+    'capacity', 'mode', 'amenities', 'problemRevealMode', 'problemStatementsRevealed', 'eligibleColleges',
+    'eligibleBranches', 'eligibleAcademicYears', 'eligibilityRules', 'hackathonRules',
+    'submissionRules', 'codeOfConduct', 'resultDate', 'evaluationDeadline'
+];
+
+function toPublicHackathon(hackathon, now = new Date()) {
+    const source = typeof hackathon?.toObject === 'function' ? hackathon.toObject() : hackathon;
+    const publicEvent = Object.fromEntries(PUBLIC_HACKATHON_FIELDS
+        .filter((field) => source?.[field] !== undefined)
+        .map((field) => [field, source[field]]));
+    return {
+        ...publicEvent,
+        lifecycleState: hackathonLifecycleState(source, now),
+        registrationWindowState: hackathonRegistrationState(source, now),
+        registrationCutoff: hackathonRegistrationCutoff(source)
+    };
+}
+
 app.get('/api/hackathons', async (req, res) => {
     try {
+        // The response varies by role; prevent intermediaries from reusing an admin payload.
+        res.setHeader('Cache-Control', 'private, no-store, max-age=0, must-revalidate');
         const optionalUser = await resolveOptionalUser(req);
         const isAdmin = optionalUser?.role === 'admin';
 
@@ -876,7 +1111,9 @@ app.get('/api/hackathons', async (req, res) => {
         }
 
         const hackathons = await Hackathon.find(filter).sort({ createdAt: -1 });
-        res.json(hackathons);
+        if (isAdmin) return res.json(hackathons);
+        const now = new Date();
+        res.json(hackathons.map((event) => toPublicHackathon(event, now)));
     } catch (e) {
         res.status(500).json({ error: e.message });
     }
@@ -886,7 +1123,15 @@ app.get('/api/hackathons', async (req, res) => {
 app.get('/api/admin/hackathons', requireAuth, requireRole(['admin']), async (req, res) => {
     try {
         const hackathons = await Hackathon.find({}).sort({ createdAt: -1 });
-        res.json(hackathons);
+        const now = new Date();
+        res.json(hackathons.map((hackathon) => {
+            const source = typeof hackathon?.toObject === 'function' ? hackathon.toObject() : hackathon;
+            return {
+                ...source,
+                lifecycleState: hackathonLifecycleState(source, now),
+                registrationWindowState: hackathonRegistrationState(source, now)
+            };
+        }));
     } catch (e) {
         res.status(500).json({ error: e.message });
     }
@@ -895,11 +1140,10 @@ app.post('/api/hackathons', requireAuth, async (req, res) => {
     try {
         const isAdmin = req.user.role === 'admin';
         // Generate native ID
-        const isExplicitTest = req.body.isTest === true ||
-            (typeof req.body.id === 'string' && req.body.id.startsWith('qa-')) ||
-            (typeof req.body.name === 'string' && /^qa[-_\s]/i.test(req.body.name.trim()));
+        // Only an authenticated administrator may provision a test event marker.
+        const isExplicitTest = isAdmin && req.body.isTest === true;
 
-        const hackathonId = req.body.id || `hack-${Date.now()}`;
+        const hackathonId = isAdmin && typeof req.body.id === 'string' ? req.body.id : `hack-${Date.now()}`;
         const revealMode = req.body.problemRevealMode || 'manual';
         const isImmediate = revealMode === 'immediate';
 
@@ -960,7 +1204,7 @@ app.post('/api/hackathons', requireAuth, async (req, res) => {
             }
         }
 
-        // Notify admins if created as a proposal by student/organizer
+        // Notify admins and CodeSrijan email if created as a proposal by student/organizer
         if (!isAdmin) {
             const adminUsers = await User.find({ role: 'admin' });
             for (const adm of adminUsers) {
@@ -975,6 +1219,9 @@ app.post('/api/hackathons', requireAuth, async (req, res) => {
                     isRead: false
                 }).catch(() => {});
             }
+            sendHostEventNotificationEmail(hackathon, req.user).catch((err) => {
+                console.error('Host event email notification failed:', err?.message || err);
+            });
         }
 
         res.json(hackathon);
@@ -983,22 +1230,121 @@ app.post('/api/hackathons', requireAuth, async (req, res) => {
     }
 });
 
+app.post('/api/hackathons/host-request', async (req, res) => {
+    try {
+        const viewer = await resolveOptionalUser(req);
+        const coordinatorEmail = String(req.body?.coordinatorEmail || viewer?.email || '').trim();
+        if (!req.body?.name || !req.body?.registrationStart || !req.body?.registrationEnd || !/^[^s@]+@[^s@]+.[^s@]+$/.test(coordinatorEmail)) {
+            return res.status(400).json({ message: "Missing required event name, dates, or valid coordinator email." });
+        }
+
+        const hackathonId = `hack-${Date.now()}`;
+        const revealMode = req.body.problemRevealMode || 'manual';
+        const isImmediate = revealMode === 'immediate';
+        const hackathonData = {
+            ...req.body,
+            id: hackathonId,
+            status: 'draft',
+            mode: req.body.mode || 'online',
+            amenities: Array.isArray(req.body.amenities) ? req.body.amenities : [],
+            problemRevealMode: revealMode,
+            problemStatementsRevealed: isImmediate,
+            entryType: req.body.entryType || 'free',
+            fee: req.body.entryType === 'paid' ? (Number(req.body.fee) || 0) : 0,
+            feeBasis: req.body.feeBasis || 'per_team',
+            currency: 'INR',
+            institutionName: req.body.institutionName,
+            coordinatorEmail,
+            coordinatorName: req.body.coordinatorName || viewer?.name || 'Event Coordinator',
+            coordinatorPhone: req.body.coordinatorPhone,
+            createdBy: viewer?.id || 'public-host-request',
+            isTest: false
+        };
+
+        const hackathon = new Hackathon(hackathonData);
+        await hackathon.save();
+
+        if (Array.isArray(req.body.problemStatements) && req.body.problemStatements.length > 0) {
+            for (let i = 0; i < req.body.problemStatements.length; i++) {
+                const ps = req.body.problemStatements[i];
+                if (ps && ps.title) {
+                    await ProblemStatement.create({
+                        id: `ps-${Date.now()}-${i}-${Math.random().toString(36).substr(2, 4)}`,
+                        hackathonId: hackathon.id,
+                        title: ps.title,
+                        slug: ps.slug || ps.title.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+                        domain: ps.track || ps.domain || 'General',
+                        difficulty: ps.difficulty || 'medium',
+                        description: ps.description || ps.title,
+                        fullDescription: ps.fullDescription || ps.description || ps.title,
+                        requirements: Array.isArray(ps.requirements) ? ps.requirements : (ps.requirements ? [ps.requirements] : []),
+                        pdfUrl: ps.attachmentUrl || ps.pdfUrl,
+                        attachmentUrl: ps.attachmentUrl || ps.pdfUrl,
+                        isPublished: isImmediate,
+                        isLocked: !isImmediate,
+                        createdBy: viewer?.id || 'public-host-request'
+                    }).catch(err => console.error("Problem statement creation fault:", err));
+                }
+            }
+        }
+
+        const adminUsers = await User.find({ role: 'admin' });
+        for (const adm of adminUsers) {
+            await Notification.create({
+                id: `notif-${Date.now()}-${Math.random().toString(36).substr(2, 6)}`,
+                userId: adm.id,
+                type: 'system',
+                title: 'New Hackathon Proposal Submitted',
+                message: `Coordinator ${hackathonData.coordinatorName} from "${hackathonData.institutionName || 'Campus'}" submitted "${hackathonData.name}" (${hackathonData.mode.toUpperCase()}).`,
+                referenceType: 'hackathon',
+                referenceId: hackathon.id,
+                isRead: false
+            }).catch(() => {});
+        }
+
+        const emailResult = await sendHostEventNotificationEmail(hackathon, viewer || {
+            name: hackathonData.coordinatorName,
+            email: coordinatorEmail
+        }).catch((err) => ({ success: false, error: err?.message || 'Email dispatch failed' }));
+
+        res.status(201).json({ ...hackathon.toObject(), emailNotified: Boolean(emailResult?.success) });
+    } catch (e) {
+        res.status(500).json({ message: "Failed to submit host request: " + e.message });
+    }
+});
+
 app.get('/api/hackathons/active', async (req, res) => {
-    // Used by public homepage
-    const hackathon = await Hackathon.findOne({ status: { $in: ['registration_open', 'registration_closed', 'active', 'submission_open', 'evaluation'] } }).sort({ createdAt: -1 });
+    // Means the event is running now; upcoming/registration events are exposed separately.
+    const now = new Date();
+    const candidates = await Hackathon.find({ status: { $nin: ['draft', 'cancelled', 'canceled', 'archived'] }, isArchived: { $ne: true }, isTest: { $ne: true } })
+        .sort({ startDate: 1, createdAt: -1 })
+        .lean();
+    const hackathon = candidates.find((event) => hackathonLifecycleState(event, now) === 'in_progress');
     if (!hackathon) return res.status(404).json({ message: "No active hackathon is currently available." });
-    res.json(hackathon);
+    res.json(toPublicHackathon(hackathon, now));
+});
+
+app.get('/api/hackathons/featured', async (_req, res) => {
+    const now = new Date();
+    const candidates = await Hackathon.find({ status: { $nin: ['draft', 'cancelled', 'canceled', 'archived'] }, isArchived: { $ne: true }, isTest: { $ne: true } })
+        .sort({ startDate: 1, createdAt: -1 })
+        .lean();
+    const featured = candidates.find((event) => ['upcoming', 'in_progress'].includes(hackathonLifecycleState(event, now)) && hackathonRegistrationState(event, now) === 'open')
+        || candidates.find((event) => hackathonLifecycleState(event, now) === 'upcoming' && hackathonRegistrationState(event, now) === 'not_started')
+        || candidates[candidates.length - 1];
+    if (!featured) return res.status(404).json({ message: "No upcoming public hackathon is currently available." });
+    res.json(toPublicHackathon(featured, now));
 });
 
 app.get('/api/hackathons/:id', async (req, res) => {
+    // The response varies by role; prevent intermediaries from reusing an admin payload.
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0, must-revalidate');
     const hackathon = await Hackathon.findOne({ id: req.params.id });
     if (!hackathon) return res.status(404).json({ message: "No hackathons have been created yet or matching ID not found." });
-    // If not admin, hide draft hackathons
-    if (hackathon.status === 'draft') {
-        if (!req.headers.authorization) return res.status(403).json({ message: "Access forbidden." });
-        // Minimal auth check for admin visibility (In a real massive app we'd decode JWT here, but frontend blocks this view anyway)
-    }
-    res.json(hackathon);
+    const viewer = await resolveOptionalUser(req);
+    const isAdmin = viewer?.role === 'admin';
+    if (hackathon.status === 'draft' && !isAdmin) return res.status(403).json({ message: "Access forbidden." });
+    res.json(isAdmin ? hackathon : toPublicHackathon(hackathon, new Date()));
 });
 
 app.put('/api/hackathons/:id', requireAuth, requireRole(['admin']), async (req, res) => {
@@ -1133,6 +1479,7 @@ app.patch('/api/admin/hackathons/:id/hide-problems', requireAuth, requireRole(['
 
 // REGISTRATIONS & PAID HACKATHON WORKFLOW
 app.post('/api/hackathons/:id/register', requireAuth, requireRole(['student']), async (req, res) => {
+    let requiresMongoTransaction = false;
     try {
         const hackathonId = req.params.id;
         const userId = req.user.id;
@@ -1142,18 +1489,28 @@ app.post('/api/hackathons/:id/register', requireAuth, requireRole(['student']), 
         const hackathon = await Hackathon.findOne({ id: hackathonId });
         if (!hackathon) return res.status(404).json({ message: "Hackathon not found." });
 
-        const statusLower = hackathon.status ? hackathon.status.toLowerCase().trim() : '';
-        if (statusLower !== 'registration_open' && statusLower !== 'active' && statusLower !== 'upcoming' && hackathonId !== 'hack-demo-2') {
+        // Resolve authoritative pricing before any registration or team-lock side effects.
+        // A stale entryType must never turn a configured positive fee into free entry.
+        const pricing = resolveRegistrationPricing(hackathon);
+        if (pricing.status === 'unavailable') {
+            return res.status(409).json({ message: "Event fee configuration is incomplete or inconsistent. Contact the event organizer before registering." });
+        }
+        const configuredFee = pricing.amount;
+        const configuredFeeBasis = pricing.feeBasis;
+        const configuredCurrency = pricing.currency;
+
+        const now = new Date();
+        const windowState = hackathonRegistrationState(hackathon, now);
+        if (windowState === 'status_closed') {
             return res.status(403).json({ message: `Registration is currently closed for this event (Status: ${hackathon.status}).` });
         }
 
         // 2. Validate Time Window
-        const now = new Date();
-        const regStart = hackathonId === 'hack-demo-2' ? new Date(0) : new Date(hackathon.registrationStart || 0);
-        const regEnd = hackathonId === 'hack-demo-2' ? new Date("2100-01-01") : new Date(hackathon.registrationEnd || "2100-01-01");
-
-        if (now < regStart) return res.status(403).json({ message: "Registration window has not started yet." });
-        if (now > regEnd) return res.status(403).json({ message: "Registration deadline has passed." });
+        if (windowState === 'invalid') {
+            return res.status(403).json({ message: "Registration schedule is missing or invalid. Contact the event organizer." });
+        }
+        if (windowState === 'not_started') return res.status(403).json({ message: "Registration window has not started yet." });
+        if (windowState === 'closed') return res.status(403).json({ message: "Registration deadline has passed." });
 
         // 3. User Activation Pre-Check
         if (req.user.accountStatus !== 'active' || !req.user.emailVerified) {
@@ -1210,10 +1567,11 @@ app.post('/api/hackathons/:id/register', requireAuth, requireRole(['student']), 
 
         // 5. Handle Team vs Solo Registration
         let targetTeam = null;
+        let targetTeamRosterIds = [];
         let rosterMembers = [];
-        const isPaid = hackathon.entryType === 'paid' && (hackathon.fee || 0) > 0;
+        const isPaid = pricing.status === 'paid';
         let feeAmount = 0;
-        const feeBasis = hackathon.feeBasis || 'per_team';
+        const feeBasis = configuredFeeBasis;
 
         if (type === 'team') {
             const resolvedTeamId = teamId || req.user.teamId;
@@ -1230,6 +1588,7 @@ app.post('/api/hackathons/:id/register', requireAuth, requireRole(['student']), 
 
             // Check min/max team size constraints (allow solo operatives / 1-member squads)
             const allMemberIds = [...new Set([targetTeam.leaderId, ...(targetTeam.memberIds || [])])];
+            targetTeamRosterIds = allMemberIds;
             const totalMembers = allMemberIds.length;
             const minSize = Math.min(hackathon.teamSizeMin ?? 1, 1);
             const maxSize = hackathon.teamSizeMax || 6;
@@ -1262,20 +1621,13 @@ app.post('/api/hackathons/:id/register', requireAuth, requireRole(['student']), 
             // Calculate Authoritative Backend Fee
             if (isPaid) {
                 if (feeBasis === 'per_participant') {
-                    feeAmount = (hackathon.fee || 0) * totalMembers;
+                    feeAmount = configuredFee * totalMembers;
                 } else {
-                    feeAmount = hackathon.fee || 0;
+                    feeAmount = configuredFee;
                 }
             }
 
-            // Lock Team Roster
-            targetTeam.isLocked = true;
-            targetTeam.lockedForHackathonId = hackathonId;
-            targetTeam.hackathonId = hackathonId;
             const isEventTest = Boolean(hackathon.isTest || (hackathonId && hackathonId.startsWith('qa-')));
-            if (isEventTest) {
-                targetTeam.isTest = true;
-            }
             // Guard: Ensure no squad member has an active submitted or verified solo registration with financial proof
             const activeMemberSolo = await Registration.findOne({
                 hackathonId,
@@ -1293,20 +1645,6 @@ app.post('/api/hackathons/:id/register', requireAuth, requireRole(['student']), 
                 });
             }
 
-            // Clean up only genuine, unsubmitted placeholder solo registrations (no payment proof, unverified)
-            await Registration.deleteMany({
-                hackathonId,
-                userId: { $in: allMemberIds },
-                type: 'solo',
-                paymentStatus: { $in: ['pending_proof', 'not_required'] },
-                status: { $nin: ['verified', 'payment_under_review'] },
-                $and: [
-                    { $or: [{ transactionReference: { $exists: false } }, { transactionReference: null }, { transactionReference: '' }] },
-                    { $or: [{ paymentProofUrl: { $exists: false } }, { paymentProofUrl: null }, { paymentProofUrl: '' }] }
-                ]
-            });
-            await targetTeam.save();
-
         } else {
             // Solo Registration
             rosterMembers = [{
@@ -1318,7 +1656,7 @@ app.post('/api/hackathons/:id/register', requireAuth, requireRole(['student']), 
             }];
 
             if (isPaid) {
-                feeAmount = hackathon.fee || 0;
+                feeAmount = configuredFee;
             }
         }
 
@@ -1341,24 +1679,165 @@ app.post('/api/hackathons/:id/register', requireAuth, requireRole(['student']), 
             teamId: targetTeam ? targetTeam.id : undefined,
             rosterLocked: targetTeam ? true : false,
             rosterMembers,
-            entryType: hackathon.entryType || 'free',
+            entryType: isPaid ? 'paid' : 'free',
             feeAmount,
             feeBasis,
-            currency: hackathon.currency || 'INR',
+            currency: configuredCurrency,
             paymentStatus,
             status,
             verifiedAt: isPaid ? undefined : new Date(),
             isTest: isEventTest
         });
 
-        await registration.save();
-        if (targetTeam) {
-            targetTeam.isLocked = true;
-            targetTeam.hackathonId = hackathonId;
-            await targetTeam.save();
+        if (type === 'solo') {
+            requiresMongoTransaction = true;
+            // The reservation and registration are in separate collections.
+            // Commit them in one Mongo transaction so an expired/replaced
+            // lease can never be followed by a stale registration write.
+            const registrationReservationId = crypto.randomUUID();
+            let leaseConflict = false;
+            try {
+                await mongoose.connection.transaction(async (session) => {
+                    const now = new Date();
+                    const reservation = await User.updateOne({
+                        id: userId,
+                        $and: [
+                            { $or: [{ teamId: { $exists: false } }, { teamId: null }, { teamId: '' }] },
+                            { $or: [
+                                { activeRegistrationReservationExpiresAt: { $exists: false } },
+                                { activeRegistrationReservationExpiresAt: null },
+                                { activeRegistrationReservationExpiresAt: { $lte: now } }
+                            ] }
+                        ]
+                    }, { $set: {
+                        activeRegistrationReservationId: registrationReservationId,
+                        activeRegistrationReservationExpiresAt: new Date(now.getTime() + 2 * 60 * 1000)
+                    } }, { session });
+                    if (reservation.modifiedCount !== 1) {
+                        leaseConflict = true;
+                        const error = new Error('Registration lease or squad membership changed.');
+                        error.code = 'REGISTRATION_LEASE_CONFLICT';
+                        throw error;
+                    }
+
+                    // The earlier eligibility check can be stale while this
+                    // request waits for the user's reservation document.
+                    const duplicate = await Registration.exists({ hackathonId, userId }).session(session);
+                    if (duplicate) {
+                        const error = new Error('Duplicate registration.');
+                        error.code = 11000;
+                        throw error;
+                    }
+                    await registration.save({ session });
+
+                    // Recheck the fenced owner at the transaction's final
+                    // application write boundary. If the lease expired while
+                    // persistence was delayed, abort the whole transaction.
+                    const stillOwnsLease = await User.exists({
+                        id: userId,
+                        activeRegistrationReservationId: registrationReservationId,
+                        activeRegistrationReservationExpiresAt: { $gt: new Date() },
+                        $or: [{ teamId: { $exists: false } }, { teamId: null }, { teamId: '' }]
+                    }).session(session);
+                    if (!stillOwnsLease) {
+                        leaseConflict = true;
+                        const error = new Error('Registration lease expired or was replaced before commit.');
+                        error.code = 'REGISTRATION_LEASE_CONFLICT';
+                        throw error;
+                    }
+                });
+            } finally {
+                // This token-scoped cleanup cannot clear a later owner's lease.
+                await User.updateOne({ id: userId, activeRegistrationReservationId: registrationReservationId }, {
+                    $unset: { activeRegistrationReservationId: '', activeRegistrationReservationExpiresAt: '' }
+                }).catch(() => {});
+            }
+            if (leaseConflict) return res.status(409).json({ message: "Your squad membership changed or a registration is already in progress. Reload and try again." });
+        } else if (targetTeam) {
+            // Lock the exact roster and create its registration atomically.
+            // A join that commits after the initial roster read changes the
+            // Team document and makes this compare-and-set fail; a join that
+            // starts after this lock cannot pass its isLocked predicate.
+            requiresMongoTransaction = true;
+            let teamLockConflict = false;
+            try {
+                await mongoose.connection.transaction(async (session) => {
+                    const activeMemberSolo = await Registration.exists({
+                        hackathonId,
+                        userId: { $in: targetTeamRosterIds },
+                        type: 'solo',
+                        $or: [
+                            { paymentStatus: { $in: ['verified', 'payment_under_review'] } },
+                            { transactionReference: { $exists: true, $nin: [null, ''] } },
+                            { paymentProofUrl: { $exists: true, $nin: [null, ''] } }
+                        ]
+                    }).session(session);
+                    if (activeMemberSolo) {
+                        const error = new Error('A squad member has an active solo registration.');
+                        error.code = 'TEAM_REGISTRATION_ACTIVE_SOLO';
+                        throw error;
+                    }
+                    const lockedTeam = await Team.findOneAndUpdate({
+                        id: targetTeam.id,
+                        leaderId: targetTeam.leaderId,
+                        isLocked: { $ne: true },
+                        memberIds: { $all: targetTeamRosterIds, $size: targetTeamRosterIds.length }
+                    }, { $set: {
+                        isLocked: true,
+                        lockedForHackathonId: hackathonId,
+                        hackathonId,
+                        ...(isEventTest ? { isTest: true } : {})
+                    } }, { returnDocument: 'after', session });
+                    if (!lockedTeam) {
+                        teamLockConflict = true;
+                        const error = new Error('Squad roster changed before registration.');
+                        error.code = 'TEAM_REGISTRATION_ROSTER_CONFLICT';
+                        throw error;
+                    }
+                    // Delete only genuine, unsubmitted solo placeholders after
+                    // the lock succeeds, with the registration write itself.
+                    await Registration.deleteMany({
+                        hackathonId,
+                        userId: { $in: targetTeamRosterIds },
+                        type: 'solo',
+                        paymentStatus: { $in: ['pending_proof', 'not_required'] },
+                        status: { $nin: ['verified', 'payment_under_review'] },
+                        $and: [
+                            { $or: [{ transactionReference: { $exists: false } }, { transactionReference: null }, { transactionReference: '' }] },
+                            { $or: [{ paymentProofUrl: { $exists: false } }, { paymentProofUrl: null }, { paymentProofUrl: '' }] }
+                        ]
+                    }, { session });
+                    const duplicate = await Registration.exists({ hackathonId, userId }).session(session);
+                    if (duplicate) {
+                        const error = new Error('Duplicate registration.');
+                        error.code = 11000;
+                        throw error;
+                    }
+                    await registration.save({ session });
+                });
+            } catch (error) {
+                if (isMongoTransactionUnavailable(error)) {
+                    return res.status(503).json({ message: "Team registration is temporarily unavailable because the database does not support the required transaction." });
+                }
+                if (error.code === 'TEAM_REGISTRATION_ROSTER_CONFLICT' || teamLockConflict) {
+                    return res.status(409).json({ message: "The squad roster changed during registration. Reload and try again." });
+                }
+                if (error.code === 'TEAM_REGISTRATION_ACTIVE_SOLO') {
+                    return res.status(409).json({ message: "A squad member has an active solo registration. Reconcile that registration before registering the squad." });
+                }
+                throw error;
+            }
+        } else {
+            await registration.save();
         }
         res.json({ success: true, registration });
     } catch (e) {
+        if (requiresMongoTransaction && isMongoTransactionUnavailable(e)) {
+            return res.status(503).json({ message: "Solo registration is temporarily unavailable because the database does not support the required transaction." });
+        }
+        if (e.code === 'REGISTRATION_LEASE_CONFLICT') {
+            return res.status(409).json({ message: "Your squad membership changed or a registration is already in progress. Reload and try again." });
+        }
         if (e.code === 11000) {
             return res.status(409).json({ message: "Duplicate record: This operative is already registered for this event." });
         }
@@ -1780,7 +2259,7 @@ app.get('/api/users/:id/profile', requireAuth, async (req, res) => {
         res.json({
             id: user.id,
             name: user.name,
-            email: user.email,
+            ...(isAdmin || req.user.id === user.id ? { email: user.email } : {}),
             role: user.role,
             college: user.college || 'Academic Institution Unspecified',
             branch: user.branch || 'Engineering / Technology',
@@ -1886,7 +2365,7 @@ app.get('/api/admin/payments', requireAuth, requireRole(['admin']), async (req, 
 
 app.post('/api/admin/payments/:registrationId/review', requireAuth, requireRole(['admin']), async (req, res) => {
     try {
-        const { decision, reason, noteOnly } = req.body;
+        const { decision, reason, noteOnly, reAudit } = req.body;
         const now = new Date();
 
         // 1. Audit Note edit only (no status toggle)
@@ -1922,9 +2401,19 @@ app.post('/api/admin/payments/:registrationId/review', requireAuth, requireRole(
 
         const existing = await Registration.findOne({ id: req.params.registrationId });
         if (!existing) return res.status(404).json({ message: "Registration not found." });
+        const hasFinalDecision = ['verified', 'rejected'].includes(existing.paymentStatus);
+        if (hasFinalDecision && (reAudit !== true || existing.paymentStatus === paymentStatus)) {
+            return res.status(409).json({ message: "This payment has a final decision. A different decision requires an explicit re-audit." });
+        }
+        if (!hasFinalDecision && reAudit === true) {
+            return res.status(409).json({ message: "A re-audit is only available after a final payment decision." });
+        }
+        if (hasFinalDecision && !reason?.trim()) {
+            return res.status(400).json({ message: "A reason is required to re-audit a final payment decision." });
+        }
 
         const registration = await Registration.findOneAndUpdate(
-            { id: req.params.registrationId },
+            { id: req.params.registrationId, paymentStatus: existing.paymentStatus ?? null },
             {
                 $set: {
                     paymentStatus,
@@ -1940,6 +2429,9 @@ app.post('/api/admin/payments/:registrationId/review', requireAuth, requireRole(
             },
             { returnDocument: 'after' }
         );
+        if (!registration) {
+            return res.status(409).json({ message: "This payment was reviewed by another administrator. Refresh the queue." });
+        }
 
         // Retrieve User, Hackathon, and Team context for communication
         const [user, hackathon, team] = await Promise.all([
@@ -1962,6 +2454,8 @@ app.post('/api/admin/payments/:registrationId/review', requireAuth, requireRole(
         ])).filter(Boolean);
 
         if (decision === 'reject') {
+            // A rejection (including an approved-payment re-audit) does not release the squad roster.
+            // The registration remains eligible for payment retry, so members stay bound until retry or withdrawal.
             // 1. Dispatch Email with Rejection Reason
             if (userEmail) {
                 const retryUrl = `${process.env.FRONTEND_URL || 'https://codesrijan-nine.vercel.app'}/payment`;
@@ -2034,7 +2528,7 @@ app.post('/api/admin/payments/:registrationId/review', requireAuth, requireRole(
         }
 
         await logAdminActivity(req, {
-            action: decision === 'approve' ? 'APPROVE_PAYMENT' : 'REJECT_PAYMENT',
+            action: hasFinalDecision ? 'REAUDIT_PAYMENT' : decision === 'approve' ? 'APPROVE_PAYMENT' : 'REJECT_PAYMENT',
             entityType: 'REGISTRATION',
             entityId: registration.id,
             description: `${decision.toUpperCase()} payment for registration ${registration.id}. Reason: ${reviewReason.substring(0, 100)}`
@@ -2108,9 +2602,16 @@ async function streamReceiptFile(registration, res) {
     }
 
     if (registration.storageProvider === 'gridfs' && registration.storagePath) {
-        const { found, file, stream, error } = await getGridFSProofStream(registration.storagePath);
+        const { found, file, stream } = await getGridFSProofStream(registration.storagePath);
         if (!found) {
-            return res.status(404).json({ message: "Payment proof binary file not found in storage.", error });
+            return res.status(404).json({ message: "Payment proof binary file not found in storage." });
+        }
+
+        // A valid GridFS ID alone is not sufficient: only stream the object
+        // originally stored for this registration, never another record's file.
+        if (String(file.metadata?.registrationId || '') !== String(registration.id)) {
+            stream.destroy();
+            return res.status(404).json({ message: "Payment proof binary file not found in storage." });
         }
 
         const mime = file.metadata?.contentType || file.metadata?.mimeType || file.contentType || registration.proofMimeType || 'image/jpeg';
@@ -2132,6 +2633,10 @@ async function streamReceiptFile(registration, res) {
         });
 
         return stream.pipe(res);
+    }
+
+    if (registration.storageProvider === 'gridfs') {
+        return res.status(404).json({ message: "Payment proof binary file not found in storage." });
     }
 
     // Fallback for legacy direct data URIs
@@ -2251,46 +2756,34 @@ app.patch('/api/admin/problems/:id/lock', requireAuth, requireRole(['admin']), a
 
 // --- STUDENT ROUTES ---
 app.get('/api/problems', async (req, res) => {
-    // Extract published problems for global access
-    const problems = await ProblemStatement.find({ isPublished: true });
-    res.json(problems);
+    try {
+        res.setHeader('Cache-Control', 'private, no-store, max-age=0, must-revalidate');
+        const viewer = await resolveOptionalUser(req);
+        const isAdmin = viewer?.role === 'admin';
+        const problems = isAdmin
+            ? await ProblemStatement.find({}).lean()
+            : await getPublicProblemStatements();
+        res.json(problems);
+    } catch (err) {
+        res.status(500).json({ message: 'Unable to load public problem statements.' });
+    }
 });
 
 app.get('/api/hackathons/:id/problems', async (req, res) => {
     try {
-        let isAdmin = false;
-        const authHeader = req.headers.authorization;
-        if (authHeader && authHeader.startsWith('Bearer ')) {
-            const token = authHeader.split(' ')[1];
-            const session = await Session.findOne({ sessionTokenHash: crypto.createHash('sha256').update(token).digest('hex') });
-            if (session) {
-                const user = await User.findOne({ id: session.userId });
-                if (user?.role === 'admin') isAdmin = true;
-            }
-        }
+        res.setHeader('Cache-Control', 'private, no-store, max-age=0, must-revalidate');
+        const viewer = await resolveOptionalUser(req);
+        const isAdmin = viewer?.role === 'admin';
 
         const hackathon = await Hackathon.findOne({ id: req.params.id });
-        if (hackathon) {
-            const now = new Date();
-            const isStartReached = hackathon.startDate && now >= new Date(hackathon.startDate);
-            const isRevealed = hackathon.problemStatementsRevealed === true ||
-                               hackathon.problemRevealMode === 'immediate' ||
-                               isStartReached;
-            if (!isRevealed && !isAdmin) {
-                return res.json([]);
-            }
+        if (!hackathon) return res.status(404).json({ message: 'Hackathon not found.' });
+        if (!isAdmin && !areProblemStatementsReleased(hackathon)) {
+            return res.json([]);
         }
-        // Extract published problems for this hackathon OR global problems
-        let filter = {
-            $or: [
-                { hackathonId: req.params.id },
-                { hackathonId: '' },
-                { hackathonId: null },
-                { hackathonId: { $exists: false } }
-            ]
-        };
+        const filter = { hackathonId: req.params.id };
         if (!isAdmin) {
             filter.isPublished = true;
+            filter.isLocked = { $ne: true };
         }
         const problems = await ProblemStatement.find(filter);
         res.json(problems);
@@ -2300,33 +2793,44 @@ app.get('/api/hackathons/:id/problems', async (req, res) => {
 });
 
 app.get('/api/problems/:id', async (req, res) => {
-    const problem = await ProblemStatement.findOne({ id: req.params.id });
-    if (!problem) return res.status(404).json({ message: "Problem missing or invalid ID." });
-
-    if (!problem.isPublished) {
-        // Only admins can see unpublished problems natively through this hook.
-        // Wait, students shouldn't see it if it's draft.
-        // Let's implement authorization header validation if draft!
-        if (!req.headers.authorization) return res.status(403).json({ message: "Classified Problem Statement." });
-        // NOTE: Further role enforcement logic applies upstream with requireRole block. 
+    try {
+        res.setHeader('Cache-Control', 'private, no-store, max-age=0, must-revalidate');
+        const viewer = await resolveOptionalUser(req);
+        const isAdmin = viewer?.role === 'admin';
+        const problem = await ProblemStatement.findOne({ id: req.params.id }).lean();
+        if (!problem) return res.status(404).json({ message: "Problem missing or invalid ID." });
+        if (isAdmin) return res.json(problem);
+        if (!problem.isPublished || problem.isLocked === true) return res.status(404).json({ message: "Problem missing or invalid ID." });
+        if (problem.hackathonId) {
+            const hackathon = await Hackathon.findOne({ id: problem.hackathonId })
+                .select('id status isArchived problemRevealMode problemStatementsRevealed startDate').lean();
+            if (!hackathon || !areProblemStatementsReleased(hackathon)) {
+                return res.status(404).json({ message: "Problem missing or invalid ID." });
+            }
+        }
+        return res.json(problem);
+    } catch (err) {
+        return res.status(500).json({ message: "Unable to load problem statement." });
     }
-    res.json(problem);
 });
 
 // --- USER DIRECTORY (ADMIN FULL, AUTHENTICATED STUDENTS SANITIZED DIRECTORY) ---
 app.get('/api/users', requireAuth, async (req, res) => {
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0, must-revalidate');
     if (req.user && req.user.role === 'admin') {
         const users = await User.find().select('-passwordHash');
         return res.json(users);
     }
-    // Return sanitized student directory for recruitment matrix / team builder
+    // Return only public recruitment fields. Emails, friend edges, account
+    // flags, and personal cooldown timestamps are private account data.
     const users = await User.find({ role: 'student' })
-        .select('id name email role college branch year specialization bio techStack skills githubUrl linkedinUrl profilePicture teamId friends teamLeaveCooldownUntil isTest')
+        .select('id name role college branch year specialization bio techStack skills githubUrl linkedinUrl profilePicture teamId')
         .lean();
     res.json(users);
 });
 
 app.get('/api/users/search', requireAuth, async (req, res) => {
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0, must-revalidate');
     const q = String(req.query.q || '').trim();
     if (q.length < 2) return res.json([]);
     
@@ -2337,7 +2841,7 @@ app.get('/api/users/search', requireAuth, async (req, res) => {
             {
                 $or: [
                     { name: { $regex: q, $options: 'i' } },
-                    { email: { $regex: q, $options: 'i' } },
+                    ...(req.user?.role === 'admin' ? [{ email: { $regex: q, $options: 'i' } }] : []),
                     { id: { $regex: q, $options: 'i' } }
                 ]
             }
@@ -2348,7 +2852,10 @@ app.get('/api/users/search', requireAuth, async (req, res) => {
         query.$and.push({ id: { $ne: currentUserId } });
     }
 
-    const users = await User.find(query).select('id name email role college branch skills githubUrl linkedinUrl profilePicture').limit(20);
+    const projection = req.user?.role === 'admin'
+        ? 'id name email role college branch skills githubUrl linkedinUrl profilePicture'
+        : 'id name role college branch skills githubUrl linkedinUrl profilePicture';
+    const users = await User.find(query).select(projection).limit(20);
     res.json(users);
 });
 
@@ -2377,16 +2884,40 @@ app.post('/api/teams', requireAuth, requireRole(['student', 'admin']), async (re
     }
     // Only logged-in students (and admins for testing) can create teams, and they become the leader automatically.
     if (req.user.teamId) {
+        const previousResult = await Team.findOne({ id: req.user.teamId, leaderId: req.user.id, memberIds: req.user.id });
+        if (previousResult) return res.json(previousResult);
         return res.status(403).json({ message: "You are already in a team." });
     }
-    const team = new Team({
-        ...req.body, // { name: string, description: string }
-        id: `t-${Date.now()}`,
-        leaderId: req.user.id,
-        memberIds: [req.user.id] // Auto-assign as member 1
-    });
-    await team.save();
-    await User.findOneAndUpdate({ id: req.user.id }, { teamId: team.id });
+    const teamId = `t-${crypto.randomUUID()}`;
+    let team;
+    try {
+        await mongoose.connection.transaction(async (session) => {
+            const reservation = await reserveUserTeam(req.user.id, teamId, session);
+            if (reservation.modifiedCount !== 1) {
+                const error = new Error('Squad membership changed.');
+                error.code = 'TEAM_MEMBERSHIP_CONFLICT';
+                throw error;
+            }
+            const priorRosterMembership = await Team.exists({ memberIds: req.user.id }).session(session);
+            if (priorRosterMembership) {
+                const error = new Error('Existing squad roster membership found.');
+                error.code = 'TEAM_MEMBERSHIP_CONFLICT';
+                throw error;
+            }
+            team = new Team({
+                ...req.body, // { name: string, description: string }
+                id: teamId,
+                leaderId: req.user.id,
+                memberIds: [req.user.id], // Auto-assign as member 1
+                isTest: req.user.role === 'admin' && req.body.isTest === true
+            });
+            await team.save({ session });
+        });
+    } catch (error) {
+        if (isMongoTransactionUnavailable(error)) return res.status(503).json({ message: "Squad creation is temporarily unavailable because the database does not support the required transaction." });
+        if (error.code === 'TEAM_MEMBERSHIP_CONFLICT') return res.status(409).json({ message: "Your squad membership changed. Reload and try again." });
+        throw error;
+    }
     res.json(team);
 });
 app.post('/api/teams/join', requireAuth, requireRole(['student', 'admin']), async (req, res) => {
@@ -2399,8 +2930,15 @@ app.post('/api/teams/join', requireAuth, requireRole(['student', 'admin']), asyn
             cooldownUntil: req.user.teamLeaveCooldownUntil
         });
     }
-    const { teamCode } = req.body;
+    const teamCode = [req.body?.teamCode, req.body?.teamId, req.body?.code]
+        .find(value => typeof value === 'string' && value.trim())?.trim();
+    if (!teamCode) return res.status(400).json({ message: "Enter a squad invite code or team ID." });
     if (req.user.teamId) {
+        if (req.user.teamId === teamCode) {
+            const existingMembership = await Team.findOne({ id: teamCode, memberIds: req.user.id });
+            if (existingMembership) return res.json(existingMembership);
+            return res.status(409).json({ message: "Your squad membership is inconsistent and needs administrator reconciliation." });
+        }
         return res.status(403).json({ message: "You are already in a team." });
     }
     const team = await Team.findOne({ id: teamCode });
@@ -2411,26 +2949,68 @@ app.post('/api/teams/join', requireAuth, requireRole(['student', 'admin']), asyn
         teamId: team.id,
         status: { $in: ['registered', 'confirmed', 'active', 'payment_under_review', 'verified', 'awaiting_payment_proof'] }
     });
-    if (team.isLocked || team.hackathonId || activeTeamReg) {
+    if (team.isLocked || activeTeamReg) {
         return res.status(403).json({ message: "Squad roster is locked for an active hackathon registration. Direct join is blocked." });
     }
     const activeUserReg = await Registration.findOne({
-        userId: req.user.id,
+        $or: [{ userId: req.user.id }, { 'rosterMembers.userId': req.user.id }],
         status: { $in: ['registered', 'confirmed', 'active', 'payment_under_review', 'verified', 'awaiting_payment_proof'] }
     });
     if (activeUserReg) {
         return res.status(403).json({ message: "You are actively participating in a hackathon and cannot join another squad." });
     }
     const hackathon = await Hackathon.findOne({ id: team.hackathonId });
-    const maxAllowed = hackathon ? hackathon.maxTeamSize || 4 : 4;
+    const maxAllowed = hackathon ? hackathon.maxTeamSize || hackathon.teamSizeMax || 4 : 4;
     
     if (team.memberIds.length >= maxAllowed) {
         return res.status(403).json({ message: `Squad is at maximum capacity (${maxAllowed} members).` });
     }
-    team.memberIds.push(req.user.id);
-    await team.save();
-    await User.findOneAndUpdate({ id: req.user.id }, { teamId: team.id });
-    res.json(team);
+    const membership = await Team.exists({ memberIds: req.user.id });
+    if (membership) return res.status(409).json({ message: "You are already assigned to a squad." });
+    let joinedTeam;
+    try {
+        await mongoose.connection.transaction(async (session) => {
+            const reservation = await reserveUserTeam(req.user.id, team.id, session);
+            if (reservation.modifiedCount !== 1) {
+                const error = new Error('Squad membership changed.');
+                error.code = 'TEAM_MEMBERSHIP_CONFLICT';
+                throw error;
+            }
+            const registrationAfterReservation = await Registration.exists({
+                $or: [{ userId: req.user.id }, { 'rosterMembers.userId': req.user.id }],
+                status: { $in: ['registered', 'confirmed', 'active', 'payment_under_review', 'verified', 'awaiting_payment_proof'] }
+            }).session(session);
+            if (registrationAfterReservation) {
+                const error = new Error('Active registration blocks team membership.');
+                error.code = 'TEAM_ACTIVE_REGISTRATION';
+                throw error;
+            }
+            const existingRosterMembership = await Team.exists({ memberIds: req.user.id }).session(session);
+            if (existingRosterMembership) {
+                const error = new Error('Existing squad roster membership found.');
+                error.code = 'TEAM_MEMBERSHIP_CONFLICT';
+                throw error;
+            }
+            joinedTeam = await Team.findOneAndUpdate({
+                id: team.id,
+                isLocked: { $ne: true },
+                memberIds: { $ne: req.user.id },
+                $expr: { $lt: [{ $size: { $ifNull: ['$memberIds', []] } }, maxAllowed] }
+            }, { $addToSet: { memberIds: req.user.id } }, { returnDocument: 'after', session });
+            if (!joinedTeam) {
+                const error = new Error('Squad roster changed or reached capacity.');
+                error.code = 'TEAM_ROSTER_CONFLICT';
+                throw error;
+            }
+        });
+    } catch (error) {
+        if (isMongoTransactionUnavailable(error)) return res.status(503).json({ message: "Squad joining is temporarily unavailable because the database does not support the required transaction." });
+        if (error.code === 'TEAM_MEMBERSHIP_CONFLICT') return res.status(409).json({ message: "Your squad membership changed. Reload and try again." });
+        if (error.code === 'TEAM_ACTIVE_REGISTRATION') return res.status(403).json({ message: "You are actively participating in a hackathon and cannot join another squad." });
+        if (error.code === 'TEAM_ROSTER_CONFLICT') return res.status(409).json({ message: "The squad roster changed or reached capacity. Reload and try again." });
+        throw error;
+    }
+    res.json(joinedTeam);
 });
 
 app.post('/api/teams/leave', requireAuth, requireRole(['student']), async (req, res) => {
@@ -2451,6 +3031,8 @@ app.post('/api/teams/leave', requireAuth, requireRole(['student']), async (req, 
         await Team.findOneAndUpdate({ id: team.id }, { $pull: { memberIds: req.user.id } });
     }
 
+    await evictTeamMemberFromChat(req.user.id, team.id);
+
     const cooldownUntil = new Date(Date.now() + 12 * 60 * 60 * 1000);
     await User.findOneAndUpdate({ id: req.user.id }, { $unset: { teamId: "" }, $set: { teamLeaveCooldownUntil: cooldownUntil } });
     res.json({ message: "Successfully departed squad operations. 12-hour re-enlistment cooldown applied.", cooldownUntil });
@@ -2464,7 +3046,7 @@ app.delete('/api/teams/:id', requireAuth, requireRole(['student', 'admin']), asy
         teamId: team.id,
         status: { $in: ['registered', 'confirmed', 'active', 'payment_under_review', 'verified', 'awaiting_payment_proof'] }
     });
-    if (team.isLocked || team.hackathonId || activeTeamReg) {
+    if (team.isLocked || activeTeamReg) {
         return res.status(403).json({ message: "Cannot dissolve squad while participating in an active hackathon. Withdraw from the hackathon first." });
     }
 
@@ -2474,6 +3056,7 @@ app.delete('/api/teams/:id', requireAuth, requireRole(['student', 'admin']), asy
 
     await User.updateMany({ id: { $in: team.memberIds } }, { $unset: { teamId: "" } });
     await Team.findOneAndDelete({ id: team.id });
+    await Promise.all([...new Set([team.leaderId, ...(team.memberIds || [])])].map(userId => evictTeamMemberFromChat(userId, team.id)));
     res.json({ message: "Squad completely dissolved across the network." });
 });
 
@@ -2643,6 +3226,9 @@ app.get('/api/teams/:id/submission', requireAuth, async (req, res) => {
     try {
         const team = await Team.findOne({ id: req.params.id });
         if (!team) return res.status(404).json({ message: "Squad matrix missing." });
+        if (req.user.role !== 'admin' && !team.memberIds?.includes(req.user.id)) {
+            return res.status(403).json({ message: "Access denied." });
+        }
         const submission = await Submission.findOne({ teamId: team.id });
         if (!submission) return res.status(404).json({ message: "No submission recorded for squad." });
         res.json(submission);
@@ -2906,7 +3492,7 @@ app.post('/api/teams/:id/invite', requireAuth, requireRole(['student']), async (
             teamId: team.id,
             status: { $in: ['registered', 'confirmed', 'active', 'payment_under_review', 'verified', 'awaiting_payment_proof'] }
         });
-        if (team.isLocked || team.hackathonId || activeTeamReg) {
+        if (team.isLocked || activeTeamReg) {
             return res.status(403).json({ message: "Squad roster is locked for an active hackathon registration. No new invitations can be dispatched." });
         }
 
@@ -2960,39 +3546,143 @@ app.post('/api/teams/:id/invite', requireAuth, requireRole(['student']), async (
     }
 });
 app.post('/api/teams/accept-invite/:inviteId', requireAuth, requireRole(['student']), async (req, res) => {
-    if (req.user.teamLeaveCooldownUntil && new Date(req.user.teamLeaveCooldownUntil) > new Date()) {
-        const diffMs = new Date(req.user.teamLeaveCooldownUntil).getTime() - Date.now();
-        const hrs = Math.floor(diffMs / (3600 * 1000));
-        const mins = Math.ceil((diffMs % (3600 * 1000)) / (60 * 1000));
-        return res.status(403).json({ 
-            message: `12-hour squad departure cooldown active. You voluntarily left a squad and cannot create or join a team for another ${hrs}h ${mins}m.`,
-            cooldownUntil: req.user.teamLeaveCooldownUntil
-        });
-    }
-    const invite = await TeamInvitation.findOne({ id: req.params.inviteId, receiverId: req.user.id, status: 'pending' });
-    if (!invite) return res.status(404).json({ message: "Invite not found or expired." });
+    let team;
+    let teammate;
+    try {
+        const invite = await TeamInvitation.findOne({ id: req.params.inviteId, receiverId: req.user.id });
+        if (!invite) return res.status(404).json({ message: "Invite not found or expired." });
 
-    const team = await Team.findOne({ id: invite.teamId });
-    if (!team) return res.status(404).json({ message: "Team not found." });
-    if (team.isLocked) {
-        return res.status(403).json({ message: "Squad roster is locked for an active hackathon registration. Invitations cannot be accepted." });
-    }
-    const hackathon = await Hackathon.findOne({ id: team.hackathonId });
-    const maxAllowed = hackathon ? hackathon.maxTeamSize || 4 : 4;
-    
-    if (team.memberIds.length >= maxAllowed) {
-        return res.status(403).json({ message: `Squad capacity reached (${maxAllowed} members).` });
-    }
+        // A committed acceptance can be replayed only when all durable records agree.
+        if (invite.status === 'accepted') {
+            const [acceptedTeam, acceptedUser] = await Promise.all([
+                Team.findOne({ id: invite.teamId, memberIds: req.user.id }),
+                User.findOne({ id: req.user.id, teamId: invite.teamId })
+            ]);
+            if (acceptedTeam && acceptedUser) return res.json(acceptedTeam);
+            return res.status(409).json({ message: "This invitation was accepted, but membership needs administrator reconciliation." });
+        }
+        if (invite.status !== 'pending') return res.status(404).json({ message: "Invite not found or expired." });
 
-    await Team.findOneAndUpdate({ id: invite.teamId }, { $push: { memberIds: req.user.id } }, { returnDocument: 'after' });
-    await User.findOneAndUpdate({ id: req.user.id }, { teamId: invite.teamId });
-    invite.status = 'accepted';
-    await invite.save();
+        let joinedTeam;
+        try {
+            await mongoose.connection.transaction(async (session) => {
+                const pendingInvite = await TeamInvitation.findOne({ id: invite.id, receiverId: req.user.id, status: 'pending' }).session(session);
+                if (!pendingInvite || pendingInvite.teamId !== invite.teamId) {
+                    const error = new Error('Invitation is no longer pending.');
+                    error.code = 'INVITE_CONFLICT';
+                    throw error;
+                }
+                teammate = await User.findOne({ id: req.user.id }).session(session);
+                if (!teammate) {
+                    const error = new Error('Invitee account not found.');
+                    error.code = 'INVITEE_MISSING';
+                    throw error;
+                }
+                if (teammate.teamLeaveCooldownUntil && new Date(teammate.teamLeaveCooldownUntil) > new Date()) {
+                    const error = new Error('Team departure cooldown is active.');
+                    error.code = 'INVITE_COOLDOWN';
+                    throw error;
+                }
+                if (teammate.teamId || await Team.exists({ memberIds: req.user.id }).session(session)) {
+                    const error = new Error('Invitee already belongs to a squad.');
+                    error.code = 'INVITEE_ASSIGNED';
+                    throw error;
+                }
+                const activeUserReg = await Registration.exists({
+                    $or: [{ userId: req.user.id }, { 'rosterMembers.userId': req.user.id }],
+                    status: { $in: ['registered', 'confirmed', 'active', 'payment_under_review', 'verified', 'awaiting_payment_proof'] }
+                }).session(session);
+                if (activeUserReg) {
+                    const error = new Error('Invitee is registered for an active event.');
+                    error.code = 'INVITEE_ACTIVE_REGISTRATION';
+                    throw error;
+                }
+                const currentTeam = await Team.findOne({ id: invite.teamId }).session(session);
+                if (!currentTeam) {
+                    const error = new Error('Invitation team no longer exists.');
+                    error.code = 'INVITE_TEAM_MISSING';
+                    throw error;
+                }
+                const activeTeamReg = await Registration.exists({
+                    teamId: currentTeam.id,
+                    status: { $in: ['registered', 'confirmed', 'active', 'payment_under_review', 'verified', 'awaiting_payment_proof'] }
+                }).session(session);
+                if (currentTeam.isLocked || activeTeamReg) {
+                    const error = new Error('Squad roster is locked for an active event.');
+                    error.code = 'INVITE_TEAM_LOCKED';
+                    throw error;
+                }
+                const hackathon = currentTeam.hackathonId ? await Hackathon.findOne({ id: currentTeam.hackathonId }).session(session) : null;
+                const maxAllowed = hackathon ? hackathon.maxTeamSize || hackathon.teamSizeMax || 4 : 4;
+                if ((currentTeam.memberIds || []).length >= maxAllowed) {
+                    const error = new Error(`Squad capacity reached (${maxAllowed} members).`);
+                    error.code = 'INVITE_TEAM_FULL';
+                    throw error;
+                }
+                const reservation = await reserveUserTeam(req.user.id, currentTeam.id, session);
+                if (reservation.modifiedCount !== 1) {
+                    const error = new Error('Invitee membership changed.');
+                    error.code = 'INVITEE_ASSIGNED';
+                    throw error;
+                }
+                joinedTeam = await Team.findOneAndUpdate({
+                    id: currentTeam.id,
+                    isLocked: { $ne: true },
+                    memberIds: { $ne: req.user.id },
+                    $expr: { $lt: [{ $size: { $ifNull: ['$memberIds', []] } }, maxAllowed] }
+                }, { $addToSet: { memberIds: req.user.id } }, { returnDocument: 'after', session });
+                if (!joinedTeam) {
+                    const error = new Error('The squad roster changed or reached capacity.');
+                    error.code = 'INVITE_TEAM_CONFLICT';
+                    throw error;
+                }
+                const acceptedInvite = await TeamInvitation.findOneAndUpdate(
+                    { id: invite.id, receiverId: req.user.id, teamId: currentTeam.id, status: 'pending' },
+                    { $set: { status: 'accepted', respondedAt: new Date() } },
+                    { returnDocument: 'after', session }
+                );
+                if (!acceptedInvite) {
+                    const error = new Error('Invitation is no longer pending.');
+                    error.code = 'INVITE_CONFLICT';
+                    throw error;
+                }
+            });
+        } catch (error) {
+            if (isMongoTransactionUnavailable(error)) return res.status(503).json({ message: "Invitation acceptance is unavailable because the database does not support the required transaction." });
+            if (error.code === 'INVITE_CONFLICT') return res.status(409).json({ message: "This invitation is no longer available." });
+            if (error.code === 'INVITEE_MISSING' || error.code === 'INVITE_TEAM_MISSING') return res.status(404).json({ message: "Invitee or team no longer exists." });
+            if (error.code === 'INVITE_COOLDOWN') return res.status(403).json({ message: error.message });
+            if (error.code === 'INVITEE_ASSIGNED') return res.status(409).json({ message: "You are already assigned to a squad. Leave it before accepting another invitation." });
+            if (error.code === 'INVITEE_ACTIVE_REGISTRATION') return res.status(409).json({ message: "You are already registered for an active event and cannot join another squad." });
+            if (error.code === 'INVITE_TEAM_LOCKED') return res.status(403).json({ message: "Squad roster is locked for an active hackathon registration. Invitations cannot be accepted." });
+            if (error.code === 'INVITE_TEAM_FULL' || error.code === 'INVITE_TEAM_CONFLICT') return res.status(409).json({ message: error.message });
+
+            // A transaction may commit while its acknowledgment is lost. Report
+            // success only if invitation, user, and roster now agree durably.
+            const [persistedInvite, persistedTeam, persistedUser] = await Promise.all([
+                TeamInvitation.findOne({ id: invite.id, receiverId: req.user.id }).lean(),
+                Team.findOne({ id: invite.teamId, memberIds: req.user.id }).lean(),
+                User.findOne({ id: req.user.id, teamId: invite.teamId }).lean()
+            ]);
+            if (persistedInvite?.teamId === invite.teamId && persistedInvite.status === 'accepted' && persistedTeam && persistedUser) {
+                joinedTeam = persistedTeam;
+                teammate = persistedUser;
+            } else if (persistedInvite?.status === 'accepted') {
+                console.error('[INVITE ACCEPT RECONCILIATION REQUIRED]', invite.id, req.user.id);
+                return res.status(500).json({ message: "Invitation acceptance needs administrator reconciliation." });
+            } else {
+                throw error;
+            }
+        }
+        team = joinedTeam;
+    } catch (error) {
+        return res.status(500).json({ error: error.message });
+    }
 
     // Dispatches: Teammate receives email AND in-app notification; Leader receives email only
     try {
         const leaderUser = await User.findOne({ id: team.leaderId }).lean();
-        const teammateUser = await User.findOne({ id: req.user.id }).lean();
+        const teammateUser = teammate || await User.findOne({ id: req.user.id }).lean();
 
         // 1. Teammate Email & Notification
         if (teammateUser?.email) {
@@ -3023,6 +3713,27 @@ app.get('/api/teams/invitations/me', requireAuth, requireRole(['student']), asyn
     const invites = await TeamInvitation.find({ receiverId: req.user.id, status: 'pending' });
     res.json(invites);
 });
+app.get('/api/teams/invitations/:inviteId', requireAuth, requireRole(['student']), async (req, res) => {
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0, must-revalidate');
+    const invitation = await TeamInvitation.findOne({
+        id: req.params.inviteId,
+        receiverId: req.user.id,
+        status: 'pending'
+    }).select('id teamId senderId status createdAt').lean();
+    if (!invitation) return res.status(404).json({ message: 'Invitation not found or expired.' });
+
+    const [team, sender] = await Promise.all([
+        Team.findOne({ id: invitation.teamId }).select('id name').lean(),
+        User.findOne({ id: invitation.senderId }).select('id name profilePicture').lean()
+    ]);
+    if (!team || !sender) return res.status(404).json({ message: 'Invitation not found or expired.' });
+
+    res.json({
+        invitation: { id: invitation.id, status: invitation.status, createdAt: invitation.createdAt },
+        team: { id: team.id, name: team.name },
+        sender: { id: sender.id, name: sender.name, profilePicture: sender.profilePicture || null }
+    });
+});
 
 app.post('/api/teams/:id/select-problem', requireAuth, requireRole(['student']), async (req, res) => {
     const { problemId } = req.body;
@@ -3032,7 +3743,7 @@ app.post('/api/teams/:id/select-problem', requireAuth, requireRole(['student']),
     if (team.leaderId !== req.user.id) return res.status(403).json({ message: "Squad directive: Only leaders can select the project vector." });
     if (team.isSubmitted) return res.status(403).json({ message: "Payload already deployed. Architecture locked." });
 
-    const problem = await ProblemStatement.findOne({ id: problemId, isPublished: true });
+    const [problem] = await getPublicProblemStatements({ id: problemId });
     if (!problem) return res.status(404).json({ message: "Valid published matrix not located." });
     
     if (problem.hackathonId && problem.hackathonId !== team.hackathonId) {
@@ -3056,7 +3767,7 @@ app.post('/api/teams/:id/request', requireAuth, requireRole(['student', 'admin']
             teamId: team.id,
             status: { $in: ['registered', 'confirmed', 'active', 'payment_under_review', 'verified', 'awaiting_payment_proof'] }
         });
-        if (team.isLocked || team.hackathonId || activeTeamReg) {
+        if (team.isLocked || activeTeamReg) {
             return res.status(403).json({ message: "Cannot request to join: This squad is actively participating in a hackathon with locked rosters." });
         }
 
@@ -3105,28 +3816,139 @@ app.get('/api/teams/requests/me', requireAuth, requireRole(['student', 'admin'])
 app.post('/api/teams/requests/:id/:action', requireAuth, requireRole(['student', 'admin']), async (req, res) => {
     try {
         const { action } = req.params; // 'accept' | 'reject'
-        const request = await TeamJoinRequest.findOne({ id: req.params.id, status: 'pending' });
+        if (action !== 'accept' && action !== 'reject') return res.status(400).json({ message: "Action must be accept or reject." });
+
+        const request = await TeamJoinRequest.findOne({ id: req.params.id });
         if (!request) return res.status(404).json({ message: "Join signature not found." });
 
         const team = await Team.findOne({ id: request.teamId });
         if (!team || team.leaderId !== req.user.id) return res.status(403).json({ message: "Squad Leader clearance required." });
 
+        if (action === 'accept' && request.status === 'approved') {
+            const [approvedTeam, approvedUser] = await Promise.all([
+                Team.findOne({ id: request.teamId, memberIds: request.userId }),
+                User.findOne({ id: request.userId, teamId: request.teamId })
+            ]);
+            if (approvedTeam && approvedUser) return res.json({ message: "Signature accepted.", team: approvedTeam });
+            return res.status(409).json({ message: "This request is approved, but membership needs administrator reconciliation." });
+        }
+        if (request.status !== 'pending') return res.status(404).json({ message: "Join signature not found." });
+
         if (action === 'accept') {
-            const hackathon = await Hackathon.findOne({ id: team.hackathonId });
-            const maxAllowed = hackathon ? hackathon.maxTeamSize || 4 : 4;
-            
-            if (team.memberIds.length >= maxAllowed) return res.status(403).json({ message: `Squad capacity reached (${maxAllowed} members).` });
+            let joinedTeam;
+            let student;
+            try {
+                await mongoose.connection.transaction(async (session) => {
+                    const pendingRequest = await TeamJoinRequest.findOne({ id: request.id, status: 'pending' }).session(session);
+                    if (!pendingRequest || pendingRequest.userId !== request.userId || pendingRequest.teamId !== request.teamId) {
+                        const error = new Error('Join request is no longer pending.');
+                        error.code = 'JOIN_REQUEST_CONFLICT';
+                        throw error;
+                    }
+                    const currentTeam = await Team.findOne({ id: request.teamId }).session(session);
+                    if (!currentTeam || currentTeam.leaderId !== req.user.id) {
+                        const error = new Error('Team authorization changed.');
+                        error.code = 'JOIN_REQUEST_FORBIDDEN';
+                        throw error;
+                    }
+                    const hackathon = currentTeam.hackathonId ? await Hackathon.findOne({ id: currentTeam.hackathonId }).session(session) : null;
+                    const maxAllowed = hackathon ? hackathon.maxTeamSize || hackathon.teamSizeMax || 4 : 4;
+                    const activeTeamReg = await Registration.exists({
+                        teamId: currentTeam.id,
+                        status: { $in: ['registered', 'confirmed', 'active', 'payment_under_review', 'verified', 'awaiting_payment_proof'] }
+                    }).session(session);
+                    if (currentTeam.isLocked || activeTeamReg) {
+                        const error = new Error('The squad roster is locked for an active event.');
+                        error.code = 'JOIN_REQUEST_TEAM_LOCKED';
+                        throw error;
+                    }
+                    if ((currentTeam.memberIds || []).length >= maxAllowed) {
+                        const error = new Error(`Squad capacity reached (${maxAllowed} members).`);
+                        error.code = 'JOIN_REQUEST_TEAM_FULL';
+                        throw error;
+                    }
 
-            // Re-verify the student is still free
-            const student = await User.findOne({ id: request.userId });
-            if (student.teamId) return res.status(400).json({ message: "Operative already aligned with another squad." });
+                    student = await User.findOne({ id: request.userId }).session(session);
+                    if (!student) {
+                        const error = new Error('Operative account not found.');
+                        error.code = 'JOIN_REQUEST_USER_MISSING';
+                        throw error;
+                    }
+                    if (student.teamLeaveCooldownUntil && new Date(student.teamLeaveCooldownUntil) > new Date()) {
+                        const error = new Error('Operative team departure cooldown is active.');
+                        error.code = 'JOIN_REQUEST_COOLDOWN';
+                        throw error;
+                    }
+                    if (student.teamId || await Team.exists({ memberIds: request.userId }).session(session)) {
+                        const error = new Error('Operative already aligned with another squad.');
+                        error.code = 'JOIN_REQUEST_USER_ASSIGNED';
+                        throw error;
+                    }
+                    const activeUserReg = await Registration.exists({
+                        $or: [{ userId: request.userId }, { 'rosterMembers.userId': request.userId }],
+                        status: { $in: ['registered', 'confirmed', 'active', 'payment_under_review', 'verified', 'awaiting_payment_proof'] }
+                    }).session(session);
+                    if (activeUserReg) {
+                        const error = new Error('Operative is actively participating in a hackathon.');
+                        error.code = 'JOIN_REQUEST_ACTIVE_REGISTRATION';
+                        throw error;
+                    }
 
-            team.memberIds.push(request.userId);
-            await team.save();
-            student.teamId = team.id;
-            await student.save();
+                    const reservation = await reserveUserTeam(request.userId, currentTeam.id, session);
+                    if (reservation.modifiedCount !== 1) {
+                        const error = new Error('Operative membership changed.');
+                        error.code = 'JOIN_REQUEST_MEMBERSHIP_CONFLICT';
+                        throw error;
+                    }
+                    joinedTeam = await Team.findOneAndUpdate({
+                        id: currentTeam.id,
+                        leaderId: req.user.id,
+                        isLocked: { $ne: true },
+                        memberIds: { $ne: request.userId },
+                        $expr: { $lt: [{ $size: { $ifNull: ['$memberIds', []] } }, maxAllowed] }
+                    }, { $addToSet: { memberIds: request.userId } }, { returnDocument: 'after', session });
+                    if (!joinedTeam) {
+                        const error = new Error('The squad roster changed or reached capacity.');
+                        error.code = 'JOIN_REQUEST_TEAM_CONFLICT';
+                        throw error;
+                    }
+                    const approvedRequest = await TeamJoinRequest.findOneAndUpdate(
+                        { id: request.id, userId: request.userId, teamId: currentTeam.id, status: 'pending' },
+                        { $set: { status: 'approved', respondedAt: new Date() } },
+                        { returnDocument: 'after', session }
+                    );
+                    if (!approvedRequest) {
+                        const error = new Error('Join request is no longer pending.');
+                        error.code = 'JOIN_REQUEST_CONFLICT';
+                        throw error;
+                    }
+                });
+            } catch (error) {
+                if (isMongoTransactionUnavailable(error)) return res.status(503).json({ message: "Join-request approval is temporarily unavailable because the database does not support the required transaction." });
+                if (error.code === 'JOIN_REQUEST_CONFLICT') return res.status(409).json({ message: "This join request is no longer available." });
+                if (error.code === 'JOIN_REQUEST_FORBIDDEN') return res.status(403).json({ message: "Squad Leader clearance required." });
+                if (error.code === 'JOIN_REQUEST_TEAM_LOCKED') return res.status(403).json({ message: "Cannot approve: this squad is actively participating in an event with a locked roster." });
+                if (error.code === 'JOIN_REQUEST_TEAM_FULL') return res.status(403).json({ message: error.message });
+                if (error.code === 'JOIN_REQUEST_USER_MISSING') return res.status(404).json({ message: "Operative account not found." });
+                if (error.code === 'JOIN_REQUEST_COOLDOWN') return res.status(403).json({ message: error.message });
+                if (error.code === 'JOIN_REQUEST_USER_ASSIGNED') return res.status(400).json({ message: "Operative already aligned with another squad." });
+                if (error.code === 'JOIN_REQUEST_ACTIVE_REGISTRATION') return res.status(403).json({ message: "Operative is actively participating in a hackathon." });
+                if (error.code === 'JOIN_REQUEST_MEMBERSHIP_CONFLICT' || error.code === 'JOIN_REQUEST_TEAM_CONFLICT') return res.status(409).json({ message: "The squad roster changed. Reload the request and try again." });
 
-            request.status = 'approved';
+                // A transaction commit acknowledgment can be lost after all
+                // three writes persist. Treat that outcome as success only
+                // when this request still identifies the same user and team
+                // and the durable membership plus terminal status agree.
+                const [persistedRequest, persistedTeam, persistedUser] = await Promise.all([
+                    TeamJoinRequest.findOne({ id: request.id }).lean(),
+                    Team.findOne({ id: request.teamId, memberIds: request.userId }).lean(),
+                    User.findOne({ id: request.userId, teamId: request.teamId }).lean()
+                ]);
+                if (persistedRequest?.userId === request.userId && persistedRequest?.teamId === request.teamId && persistedRequest.status === 'approved' && persistedTeam && persistedUser) {
+                    return res.json({ message: "Signature accepted.", team: persistedTeam });
+                }
+                throw error;
+            }
             
             // Dispatches: Teammate receives email AND in-app notification; Leader receives email only
             try {
@@ -3152,7 +3974,12 @@ app.post('/api/teams/requests/:id/:action', requireAuth, requireRole(['student',
                 console.error('[REQUEST ACCEPT NOTIF ERROR]', notifErr.message);
             }
         } else {
-            request.status = 'rejected';
+            const rejectedRequest = await TeamJoinRequest.findOneAndUpdate(
+                { id: request.id, status: 'pending' },
+                { $set: { status: 'rejected', respondedAt: new Date() } },
+                { returnDocument: 'after' }
+            );
+            if (!rejectedRequest) return res.status(409).json({ message: "This join request is no longer available." });
 
             const notification = new Notification({
                 id: `notif-${Date.now()}`,
@@ -3164,7 +3991,6 @@ app.post('/api/teams/requests/:id/:action', requireAuth, requireRole(['student',
             });
             await notification.save();
         }
-        await request.save();
         res.json({ message: `Signature ${action}ed.` });
     } catch (e) { res.status(500).json({ error: e.message }) }
 });
@@ -3250,6 +4076,7 @@ app.post('/api/teams/:id/kick', requireAuth, requireRole(['student', 'admin']), 
         team.memberIds = team.memberIds.filter(id => id !== userId);
         await team.save();
         await User.findOneAndUpdate({ id: userId }, { teamId: null, teamLeaveCooldownUntil: null });
+        await evictTeamMemberFromChat(userId, team.id);
 
         // Dispatch official expulsion notification to the removed operative
         const kickNotification = new Notification({
@@ -3295,6 +4122,24 @@ app.post('/api/submissions', requireAuth, requireRole(['student']), async (req, 
     const team = await Team.findOne({ id: teamId, memberIds: req.user.id });
     if (!team) return res.status(403).json({ message: "Not a core member of this team." });
 
+    if (team.leaderId !== req.user.id) {
+        return res.status(403).json({ message: "Only the squad leader can submit the final project." });
+    }
+
+    const isSafeExternalUrl = value => {
+        if (value == null || value === '') return true;
+        if (typeof value !== 'string' || value.length > 2048) return false;
+        try {
+            const parsed = new URL(value);
+            return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+        } catch {
+            return false;
+        }
+    };
+    if (!isSafeExternalUrl(repositoryUrl) || !isSafeExternalUrl(demoUrl)) {
+        return res.status(400).json({ message: "Submission links must be valid HTTP or HTTPS URLs." });
+    }
+
     // Epic D: Final Submission Lock
     if (team.isSubmitted || team.status === 'submitted') {
         return res.status(403).json({ message: "Project stream is LOCKED. Final submission has already been recorded for evaluation." });
@@ -3313,28 +4158,40 @@ app.post('/api/submissions', requireAuth, requireRole(['student']), async (req, 
         }
     }
 
-    // Create Submission Schema Record
-    const submission = new Submission({
-        id: `sub-${Date.now()}`,
-        teamId,
-        hackathonId: team.hackathonId,
-        projectId: (await Project.findOne({ teamId: team.id, hackathonId: team.hackathonId }))?.id,
-        submittedBy: req.user.id,
-        projectTitle,
-        description,
-        githubUrl: repositoryUrl,
-        liveDemoUrl: demoUrl,
-        status: 'submitted'
-    });
-    await submission.save();
+    // Claim the final submission transition atomically before creating its record.
+    const claimedTeam = await Team.findOneAndUpdate(
+        { id: team.id, leaderId: req.user.id, memberIds: req.user.id, isSubmitted: { $ne: true }, status: { $ne: 'submitted' } },
+        { $set: { isSubmitted: true, status: 'submitted', repositoryUrl, demoUrl } },
+        { returnDocument: 'after' }
+    );
+    if (!claimedTeam) {
+        return res.status(409).json({ message: "Project submission has already been recorded." });
+    }
 
-    // Revert backwards compat on Team just to be safe
-    team.isSubmitted = true;
-    team.repositoryUrl = repositoryUrl;
-    team.demoUrl = demoUrl;
-    await team.save();
-
-    res.json(submission);
+    try {
+        const submission = await Submission.create({
+            id: `sub-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            teamId,
+            hackathonId: team.hackathonId,
+            projectId: (await Project.findOne({ teamId: team.id, hackathonId: team.hackathonId }))?.id,
+            submittedBy: req.user.id,
+            projectTitle,
+            description,
+            githubUrl: repositoryUrl,
+            liveDemoUrl: demoUrl,
+            submittedAt: new Date(),
+            status: 'submitted'
+        });
+        return res.json(submission);
+    } catch (error) {
+        // Restore the prior state if the record write fails; only undo this claim.
+        await Team.updateOne(
+            { id: team.id, isSubmitted: true, status: 'submitted', repositoryUrl, demoUrl },
+            { $set: { isSubmitted: false, status: team.status || 'active', repositoryUrl: team.repositoryUrl || '', demoUrl: team.demoUrl || '' } }
+        ).catch(() => {});
+        console.error('[SUBMISSION] Failed to create final submission record.', error);
+        return res.status(500).json({ message: "Failed to create project submission." });
+    }
 });
 
 // ADMIN TEST CASE: SEED / RUN TEST SUBMISSION FLOW
@@ -3342,6 +4199,9 @@ app.post('/api/admin/submissions/test-submission', requireAuth, requireRole(['ad
     try {
         const testSquadId = req.body.teamId || `team-test-${Date.now().toString(36)}`;
         let team = await Team.findOne({ id: testSquadId });
+        if (team && team.isTest !== true) {
+            return res.status(409).json({ message: "Test submissions can only be attached to a team explicitly marked as test data." });
+        }
         if (!team) {
             team = await Team.create({
                 id: testSquadId,
@@ -3372,6 +4232,7 @@ app.post('/api/admin/submissions/test-submission', requireAuth, requireRole(['ad
             liveDemoUrl: req.body.liveDemoUrl || "https://vanguard-mesh-demo.vercel.app",
             figmaUrl: "https://figma.com/@codesrijan/vanguard-spec",
             demoVideoUrl: "https://youtu.be/vanguard-test-demo",
+            submittedAt: new Date(),
             status: 'submitted',
             isTest: true
         });
@@ -3792,6 +4653,40 @@ app.put('/api/judge/submissions/:id/evaluation', requireAuth, requireRole(['judg
 
 
 // CERTIFICATES 
+function validateCertificateTemplateUrl(value) {
+    if (typeof value !== 'string' || value.length === 0) {
+        return { valid: false, message: 'Certificate template must be a valid HTTPS URL or supported certificate data URI.' };
+    }
+
+    if (value.startsWith('data:application/pdf;base64,')) {
+        if (value.length > 14 * 1024 * 1024) return { valid: false, message: 'Certificate template exceeds the 10 MB limit.' };
+        const encoded = value.slice('data:application/pdf;base64,'.length);
+        if (!encoded || encoded.length % 4 !== 0 || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(encoded)) {
+            return { valid: false, message: 'Certificate PDF template data is invalid.' };
+        }
+        const bytes = Buffer.from(encoded, 'base64');
+        if (bytes.length === 0 || bytes.length > 10 * 1024 * 1024 || bytes.toString('base64') !== encoded || !bytes.subarray(0, 5).equals(Buffer.from('%PDF-'))) {
+            return { valid: false, message: 'Certificate PDF template data is invalid or exceeds the 10 MB limit.' };
+        }
+        return { valid: true };
+    }
+
+    if (value.startsWith('data:')) {
+        if (value.length > 14 * 1024 * 1024) return { valid: false, message: 'Certificate template exceeds the 10 MB limit.' };
+        const result = validateCertificateFileData(value);
+        return result.valid ? { valid: true } : { valid: false, message: result.message };
+    }
+
+    try {
+        if (value.length > 2048) throw new Error('template URL too long');
+        const url = new URL(value);
+        if (url.protocol !== 'https:' || !url.hostname || url.username || url.password) throw new Error('invalid template URL');
+        return { valid: true };
+    } catch {
+        return { valid: false, message: 'Certificate template must be a valid HTTPS URL without embedded credentials.' };
+    }
+}
+
 app.post('/api/certificates/generate', requireAuth, async (req, res) => {
     // Allow users to request their own certificate if team is submitted
     if (!req.user.teamId) return res.status(403).json({ message: "No team assigned." });
@@ -3816,17 +4711,65 @@ app.post('/api/certificates/generate', requireAuth, async (req, res) => {
     res.json(cert);
 });
 
-app.get('/api/certificates/verify/:id', async (req, res) => {
-    const cert = await Certificate.findOne({ id: req.params.id });
-    if (!cert) return res.status(404).json({ message: "Invalid cryptographic certificate payload." });
-    res.json(cert);
+const certificateVerificationRateLimiter = createCertificateVerificationRateLimiter();
+app.get('/api/certificates/verify/:id', certificateVerificationRateLimiter, async (req, res) => {
+    try {
+        const identifier = req.params.id?.trim();
+        if (!identifier || identifier.length > 128) {
+            return res.status(400).json({ valid: false, status: 'invalid', message: 'Invalid certificate identifier.' });
+        }
+
+        const cert = await Certificate.findOne({
+            $or: [{ id: identifier }, { 'metadata.verificationCode': identifier }]
+        }).lean();
+        if (!cert) {
+            return res.status(404).json({ valid: false, status: 'invalid', message: 'Certificate could not be verified.' });
+        }
+
+        if (cert.status === 'revoked') {
+            return res.json({ valid: false, certificateId: cert.id, status: 'revoked' });
+        }
+
+        return res.json({
+            valid: true,
+            certificateId: cert.id,
+            recipientName: cert.userName || null,
+            certificateTitle: cert.metadata?.title || cert.type || 'Participation Certificate',
+            eventName: cert.metadata?.eventName || null,
+            issuedBy: 'CodeSrijan',
+            issuedAt: cert.issueDate || cert.createdAt || null,
+            status: 'valid'
+        });
+    } catch {
+        console.error('[CERTIFICATE VERIFY] Lookup failed.');
+        return res.status(500).json({ valid: false, status: 'error', message: 'Certificate verification is temporarily unavailable.' });
+    }
 });
 
 // Retrieve authenticated user's certificates
 app.get('/api/certificates/my', requireAuth, async (req, res) => {
     try {
         const certs = await Certificate.find({ userId: req.user.id }).sort({ createdAt: -1 });
-        res.json(certs);
+        res.json(certs.map(cert => ({
+            id: cert.id,
+            userId: cert.userId,
+            userName: cert.userName,
+            teamId: cert.teamId,
+            hackathonId: cert.hackathonId,
+            type: cert.type,
+            issuedBy: cert.issuedBy,
+            status: cert.status,
+            issueDate: cert.issueDate,
+            createdAt: cert.createdAt,
+            metadata: {
+                title: cert.metadata?.title,
+                verificationCode: cert.metadata?.verificationCode,
+                eventName: cert.metadata?.eventName,
+                teamName: cert.metadata?.teamName,
+                // The certificate page downloads this owner-authorized file directly.
+                fileUrl: cert.metadata?.fileUrl
+            }
+        })));
     } catch (e) {
         res.status(500).json({ message: "Failed to retrieve certificates." });
     }
@@ -3836,9 +4779,9 @@ app.get('/api/certificates/my', requireAuth, async (req, res) => {
 app.post('/api/admin/certificates/upload', requireAuth, requireRole(['admin']), async (req, res) => {
     try {
         const { recipientType, userId, teamId, hackathonId, title, type, fileData, notes } = req.body;
-        if (!fileData) {
-            return res.status(400).json({ message: "Certificate file upload (PDF or Image) is required." });
-        }
+        const validatedFile = validateCertificateFileData(fileData);
+        if (!validatedFile.valid) return res.status(validatedFile.status).json({ message: validatedFile.message });
+        const safeFileData = `data:${validatedFile.mimeType};base64,${validatedFile.buffer.toString('base64')}`;
 
         let targetUsers = [];
         if (recipientType === 'user' && userId) {
@@ -3877,7 +4820,7 @@ app.post('/api/admin/certificates/upload', requireAuth, requireRole(['admin']), 
                 metadata: {
                     title: title || 'Official Certificate of Recognition',
                     verificationCode: certId,
-                    fileUrl: fileData,
+                    fileUrl: safeFileData,
                     notes: notes || '',
                     recipientEmail: u.email
                 }
@@ -3897,7 +4840,11 @@ app.post('/api/admin/certificates/upload', requireAuth, requireRole(['admin']), 
             }).catch(() => {});
         }
 
-        res.json({ success: true, count: issued.length, issued });
+        res.json({
+            success: true,
+            count: issued.length,
+            issued: issued.map(cert => ({ id: cert.id, userId: cert.userId, userName: cert.userName }))
+        });
     } catch (e) {
         res.status(500).json({ message: e.message || "Failed to upload certificate." });
     }
@@ -3961,10 +4908,6 @@ app.post('/api/recruitment', requireAuth, requireRole(['student']), async (req, 
 });
 
 // PROBLEMS
-app.get('/api/problems', requireAuth, async (req, res) => {
-    const problems = await ProblemStatement.find();
-    res.json(problems);
-});
 app.post('/api/problems', requireAuth, requireRole(['admin']), async (req, res) => {
     const problem = new ProblemStatement(req.body);
     await problem.save();
@@ -4248,44 +5191,80 @@ app.post('/api/faqs', requireAuth, requireRole(['admin']), async (req, res) => {
 
 // PUBLIC LANDING PAGE STATS
 app.get('/api/search', async (req, res) => {
-    const q = (req.query.q || '').toString().toLowerCase();
+    const q = (req.query.q || '').toString().trim().slice(0, 100);
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0, must-revalidate');
     if (!q) return res.json({ teams: [], users: [], problems: [] });
     try {
-        const teamRes = await Team.find({ name: { $regex: q, $options: 'i' } }).limit(10);
-        const userRes = await User.find({ name: { $regex: q, $options: 'i' } }).select('-passwordHash').limit(10);
-        const probRes = await ProblemStatement.find({ title: { $regex: q, $options: 'i' } }).limit(10);
+        const search = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const teamRes = await Team.find({ name: { $regex: search, $options: 'i' } }).select('id name hackathonId').limit(10).lean();
+        const userRes = await User.find({ name: { $regex: search, $options: 'i' }, accountStatus: 'active' }).select('id name role profileImage').limit(10).lean();
+        const publicProblems = await getPublicProblemStatements({ title: { $regex: search, $options: 'i' } });
+        const probRes = publicProblems.slice(0, 10).map(({ id, title, description }) => ({ id, title, description }));
         res.json({ teams: teamRes, users: userRes, problems: probRes });
     } catch (err) {
         res.status(500).json({ message: "Search index failure." });
     }
 });
 
+let publicStatsCache = { data: null, expiresAt: 0 };
+
 app.get('/api/public/stats', async (req, res) => {
-    const hackersCount = await User.countDocuments({ role: 'student' });
-    const projectsCount = await Project.countDocuments();
-    const registrationsCount = await Registration.countDocuments({ isTest: { $ne: true } });
-    // Default colleges to 1 for MVP (this would normally be an aggregation on unique college names)
-    const collegesCount = (await User.distinct('college')).length || 1;
-
-    // Check if there is an active hackathon for the countdown, excluding test hackathons
-    const activeHackathon = await Hackathon.findOne({
-        status: { $in: ['active', 'registration_open'] },
-        isTest: { $ne: true }
+    if (publicStatsCache.data && Date.now() < publicStatsCache.expiresAt) {
+        return res.json(publicStatsCache.data);
+    }
+    const [testUserIds, qaData] = await Promise.all([User.distinct('id', { isTest: true }), getQaDataAncestry()]);
+    const { eventIds: testHackathonIds, teamIds: testTeamIds, projectIds: testProjectIds, registrationIds: testRegistrationIds } = qaData;
+    const productionStudentFilter = { role: 'student', isTest: { $ne: true } };
+    const hackersCount = await User.countDocuments(productionStudentFilter);
+    // A legacy QA submission can lack its own marker; its test Team remains the source of truth.
+    const projectsCount = await Project.countDocuments({
+        teamId: { $nin: testTeamIds },
+        id: { $nin: testProjectIds },
+        hackathonId: { $nin: testHackathonIds, $not: /^qa[-_]/i }
     });
+    const registrationsCount = await Registration.countDocuments({
+        isTest: { $ne: true },
+        id: { $nin: testRegistrationIds },
+        userId: { $nin: testUserIds },
+        teamId: { $nin: testTeamIds },
+        hackathonId: { $nin: testHackathonIds, $not: /^qa[-_]/i }
+    });
+    // Count actual student colleges, excluding blank and duplicate names.
+    const colleges = await User.distinct('college', { ...productionStudentFilter, college: { $type: 'string' } });
+    const collegesCount = new Set(colleges.map(college => college.trim().toLowerCase()).filter(Boolean)).size;
 
-    res.json({
+    // Select a current registration/in-progress event, never one with stale status after its dates.
+    const now = new Date();
+    const lifecycleCandidates = await Hackathon.find({
+        status: { $nin: ['draft', 'cancelled', 'canceled', 'archived'] },
+        isTest: { $ne: true },
+        isArchived: { $ne: true },
+        id: { $not: /^qa[-_]/i }
+    }).select({ _id: 0, id: 1, name: 1, category: 1, slug: 1, theme: 1, venue: 1, status: 1, startDate: 1, endDate: 1, registrationStart: 1, registrationEnd: 1, isArchived: 1 }).sort({ startDate: 1, createdAt: -1 }).lean();
+    const activeHackathon = lifecycleCandidates.find((event) => hackathonLifecycleState(event, now) === 'in_progress');
+    const featuredRegistrationEvent = lifecycleCandidates.find((event) => ['upcoming', 'in_progress'].includes(hackathonLifecycleState(event, now)) && hackathonRegistrationState(event, now) === 'open')
+        || lifecycleCandidates.find((event) => hackathonLifecycleState(event, now) === 'upcoming' && hackathonRegistrationState(event, now) === 'not_started');
+
+    const payload = {
         hackersCount: hackersCount || 0,
         projectsCount: projectsCount || 0,
         registrationsCount: registrationsCount || 0,
         collegesCount: collegesCount,
-        activeHackathon: activeHackathon || null
-    });
+        activeHackathon: activeHackathon ? toPublicHackathon(activeHackathon, now) : null,
+        featuredRegistrationEvent: featuredRegistrationEvent ? toPublicHackathon(featuredRegistrationEvent, now) : null
+    };
+    publicStatsCache = { data: payload, expiresAt: Date.now() + 20_000 };
+    res.json(payload);
 });
 
 // ANNOUNCEMENTS
 app.get('/api/announcements', async (req, res) => {
     try {
-        const announcements = await Announcement.find().sort({ createdAt: -1 });
+        const announcements = await Announcement.find({
+            isActive: { $ne: false },
+            targetAudience: 'everyone',
+            $or: [{ publishAt: null }, { publishAt: { $lte: new Date() } }]
+        }).sort({ createdAt: -1 });
         res.json(announcements);
     } catch (e) {
         res.status(500).json({ message: "Failed to fetch announcements." });
@@ -4312,6 +5291,12 @@ app.post('/api/announcements', requireAuth, requireRole(['admin']), async (req, 
 });
 
 // ADMIN USERS CRUD
+app.get('/api/admin/users', requireAuth, requireRole(['admin']), async (_req, res) => {
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0, must-revalidate');
+    const users = await User.find().select('-passwordHash').lean();
+    res.json(users);
+});
+
 app.post('/api/admin/users', requireAuth, requireRole(['admin']), async (req, res) => {
     try {
         const { id, name, email, role, password, teamId } = req.body;
@@ -4372,6 +5357,7 @@ app.delete('/api/admin/users/:id', requireAuth, requireRole(['admin']), async (r
         // 2. Clear related auth sessions and verifications
         await Session.deleteMany({ userId: user.id });
         await EmailVerification.deleteMany({ userId: user.id });
+        await disconnectUserSockets(user.id);
 
         // 3. Remove user from Firebase Auth if initialized
         try {
@@ -4508,23 +5494,7 @@ app.get('/api/admin/hackathon-operations', requireAuth, requireRole(['admin']), 
                 Submission.countDocuments({ hackathonId: h.id }).catch(() => 0)
             ]);
 
-            const startDate = h.startDate ? new Date(h.startDate) : null;
-            const endDate = h.endDate ? new Date(h.endDate) : null;
-            const regDeadline = h.registrationDeadline ? new Date(h.registrationDeadline) : null;
-            const subDeadline = h.submissionDeadline ? new Date(h.submissionDeadline) : null;
-
-            let phase = 'upcoming';
-            if (endDate && now > endDate) {
-                phase = 'concluded';
-            } else if (subDeadline && now > subDeadline) {
-                phase = 'evaluating';
-            } else if (startDate && now >= startDate) {
-                phase = 'hacking';
-            } else if (regDeadline && now > regDeadline) {
-                phase = 'registration_closed';
-            } else {
-                phase = 'registration_open';
-            }
+            const phase = hackathonOperationsPhase(h, now);
 
             return {
                 id: h.id,
@@ -4571,6 +5541,12 @@ app.get('/api/admin/hackathons/:id/export-csv', requireAuth, requireRole(['admin
         const registrations = await Registration.find({ hackathonId: req.params.id }).sort({ createdAt: -1 });
         const teams = await Team.find({ hackathonId: req.params.id });
         const teamMap = new Map(teams.map(t => [t.id, t]));
+        const leaderIds = [...new Set(registrations.map(registration => {
+            const team = registration.teamId ? teamMap.get(registration.teamId) : null;
+            return team?.leaderId || registration.userId;
+        }).filter(Boolean))];
+        const leaders = await User.find({ id: { $in: leaderIds } }).select('id name email').lean();
+        const leaderMap = new Map(leaders.map(user => [user.id, user]));
 
         // Sanitize string to prevent Excel / Google Sheets formula injection
         const sanitizeCsvCell = (val) => {
@@ -4585,7 +5561,8 @@ app.get('/api/admin/hackathons/:id/export-csv', requireAuth, requireRole(['admin
         const headers = [
             'Registration ID',
             'Squad Name',
-            'Leader ID',
+            'Leader Name',
+            'Leader Email',
             'Member Count',
             'Payment Status',
             'Fee Amount',
@@ -4596,11 +5573,13 @@ app.get('/api/admin/hackathons/:id/export-csv', requireAuth, requireRole(['admin
 
         const rows = registrations.map(r => {
             const team = r.teamId ? teamMap.get(r.teamId) : null;
+            const leader = leaderMap.get(team?.leaderId || r.userId);
             const memberCount = team ? (team.memberIds?.length || 1) : (r.rosterMembers?.length || 1);
             return [
                 sanitizeCsvCell(r.id),
                 sanitizeCsvCell(team?.name || r.teamName || 'Solo / Unassigned'),
-                sanitizeCsvCell(team?.leaderId || r.userId),
+                sanitizeCsvCell(leader?.name || 'Unknown'),
+                sanitizeCsvCell(leader?.email || ''),
                 sanitizeCsvCell(memberCount),
                 sanitizeCsvCell(r.paymentStatus || 'free'),
                 sanitizeCsvCell(r.feeAmount || 0),
@@ -4675,6 +5654,7 @@ app.post('/api/teams/:id/tasks', requireAuth, requireRole(['student', 'admin']),
         ...req.body,
         id: `tsk-${Date.now()}`,
         teamId: team.id,
+        hackathonId: team.hackathonId,
         createdBy: req.user.id
     });
     await task.save();
@@ -4722,7 +5702,7 @@ app.delete('/api/teams/:id/tasks/:taskId', requireAuth, requireRole(['student', 
     if (!team || (!team.memberIds.includes(req.user.id) && team.leaderId !== req.user.id && req.user.role !== 'admin')) return res.status(403).json({ message: "Access Denied." });
     // Tasks remain editable for sprint task management
 
-    const task = await ProjectTask.findOne({ id: req.params.taskId });
+    const task = await ProjectTask.findOne({ id: req.params.taskId, teamId: team.id });
     if (!task) return res.status(404).json({ message: "Task Node missing." });
 
     if (task.createdBy !== req.user.id && team.leaderId !== req.user.id && req.user.role !== 'admin') {
@@ -4741,19 +5721,30 @@ app.get('/api/admin/submissions', requireAuth, requireRole(['admin']), async (re
 
 // Admin Analytics Route
 app.get('/api/admin/analytics', requireAuth, requireRole(['admin']), async (req, res) => {
-    const prodFilter = { isTest: { $ne: true } };
-    const [userCount, teamCount, messageCount, hackathonCount, users, teams] = await Promise.all([
-        User.countDocuments(),
+    const { eventIds: testHackathonIds, teamIds: testTeamIds, submissionIds: testSubmissionIds } = await getQaDataAncestry();
+    const prodFilter = {
+        isTest: { $ne: true },
+        id: { $nin: testTeamIds, $not: /^(team-test-|qa[-_])/i },
+        hackathonId: { $nin: testHackathonIds, $not: /^qa[-_]/i },
+        lockedForHackathonId: { $nin: testHackathonIds, $not: /^qa[-_]/i }
+    };
+    const prodUserFilter = { isTest: { $ne: true } };
+    const [userCount, teamCount, messageCount, hackathonCount, users, teams, submissions] = await Promise.all([
+        User.countDocuments(prodUserFilter),
         Team.countDocuments(prodFilter),
         Message.countDocuments(),
-        Hackathon.countDocuments(prodFilter),
-        User.find().select('-passwordHash').limit(50),
-        Team.find(prodFilter).limit(50)
+        Hackathon.countDocuments({ isTest: { $ne: true }, id: { $nin: testHackathonIds, $not: /^qa[-_]/i } }),
+        User.find(prodUserFilter).select('-passwordHash').limit(50),
+        Team.find(prodFilter).limit(50),
+        Submission.find({
+            isTest: { $ne: true }, id: { $nin: testSubmissionIds }, teamId: { $nin: testTeamIds },
+            hackathonId: { $nin: testHackathonIds, $not: /^qa[-_]/i }
+        }).sort({ createdAt: -1 }).limit(20)
     ]);
     
     res.json({
         stats: { userCount, teamCount, messageCount, hackathonCount },
-        stream: { users, teams }
+        stream: { users, teams, submissions }
     });
 });
 
@@ -4909,37 +5900,80 @@ app.get('/api/conversations', requireAuth, async (req, res) => {
             const userSupportConvIds = activeTickets.filter(t => t.userId === req.user.id).map(t => t.conversationId).filter(Boolean);
             query = {
                 $or: [
-                    { participantIds: userId, type: { $ne: 'support' } },
+                    { participantIds: userId, type: { $nin: ['support', 'team'] } },
                     { teamId: { $in: teamIds }, type: 'team' },
                     ...(userSupportConvIds.length > 0 ? [{ id: { $in: userSupportConvIds }, type: 'support' }] : [])
                 ]
             };
         }
 
-        const conversations = await Conversation.find(query).sort({ updatedAt: -1 });
-        
-        const enrichedConversations = await Promise.all(conversations.map(async (conv) => {
-            const convObj = conv.toObject();
+        const conversations = await Conversation.find(query).sort({ updatedAt: -1 }).lean();
+        const conversationIds = conversations.map(conv => conv.id).filter(Boolean);
+        const directUserIds = conversations
+            .filter(conv => conv.type === 'direct')
+            .map(conv => conv.participantIds?.find(id => id !== userId))
+            .filter(Boolean);
+        const conversationTeamIds = [...new Set(conversations.filter(conv => conv.type === 'team').map(conv => conv.teamId).filter(Boolean))];
+
+        // Hydrate related records in batches rather than issuing user/team/ticket/message
+        // queries once per conversation. Keep the response fields compatible with Comms.
+        const [teamsForConversations, ticketsForConversations, latestMessages] = await Promise.all([
+            conversationTeamIds.length
+                ? Team.find({ id: { $in: conversationTeamIds } }).select('id name memberIds').lean()
+                : [],
+            conversationIds.length
+                ? SupportTicket.find({ conversationId: { $in: conversationIds } }).lean()
+                : [],
+            conversationIds.length
+                ? Message.aggregate([
+                    { $match: { conversationId: { $in: conversationIds } } },
+                    { $sort: { createdAt: -1 } },
+                    { $group: {
+                        _id: '$conversationId',
+                        message: { $first: '$message' },
+                        createdAt: { $first: '$createdAt' },
+                        senderId: { $first: '$senderId' }
+                    } }
+                ])
+                : []
+        ]);
+        const ticketByConversation = new Map();
+        for (const ticket of ticketsForConversations) {
+            if (!ticketByConversation.has(ticket.conversationId)) ticketByConversation.set(ticket.conversationId, ticket);
+        }
+        const relatedUserIds = [...new Set([
+            ...directUserIds,
+            ...ticketsForConversations.map(ticket => ticket.userId).filter(Boolean)
+        ])];
+        const relatedUsers = relatedUserIds.length
+            ? await User.find({ id: { $in: relatedUserIds } }).select('id name role').lean()
+            : [];
+        const usersById = new Map(relatedUsers.map(user => [user.id, user]));
+        const teamsById = new Map(teamsForConversations.map(team => [team.id, team]));
+        const latestMessageByConversation = new Map(latestMessages.map(message => [message._id, message]));
+
+        const enrichedConversations = conversations.map(conv => {
+            const convObj = { ...conv };
             if (conv.type === 'direct') {
-                const otherUserId = conv.participantIds.find(id => id !== userId);
-                const otherUser = await User.findOne({ id: otherUserId });
+                const otherUserId = conv.participantIds?.find(id => id !== userId);
+                const otherUser = usersById.get(otherUserId);
                 convObj.targetName = otherUser ? otherUser.name : 'Unknown User';
                 convObj.targetRole = otherUser ? (otherUser.role.charAt(0).toUpperCase() + otherUser.role.slice(1)) : '';
             } else if (conv.type === 'team') {
-                const team = await Team.findOne({ id: conv.teamId });
+                const team = teamsById.get(conv.teamId);
                 convObj.targetName = team ? team.name : 'Unknown Team';
-                convObj.targetRole = team ? `${team.memberIds.length} members` : '';
+                convObj.targetRole = team ? `${(team.memberIds || []).length} members` : '';
             } else if (conv.type === 'support') {
-                const ticket = await SupportTicket.findOne({ conversationId: conv.id });
+                const ticket = ticketByConversation.get(conv.id);
                 if (ticket) {
-                    const ticketUser = await User.findOne({ id: ticket.userId });
+                    const ticketUser = usersById.get(ticket.userId);
                     const userName = ticketUser ? ticketUser.name : (ticket.userId || 'Hacker');
-                    convObj.targetName = req.user.role === 'admin' 
-                        ? `[SUPPORT] ${userName} - ${ticket.subject || 'Ticket'}` 
+                    convObj.targetName = req.user.role === 'admin'
+                        ? `[SUPPORT] ${userName} - ${ticket.subject || 'Ticket'}`
                         : `[SUPPORT TICKET] ${ticket.subject || 'Admin Support'}`;
-                    convObj.targetRole = req.user.role === 'admin' 
-                        ? `Support Ticket #${ticket.id.substring(0,8)} · ${ticket.priority.toUpperCase()} · ${ticket.status.toUpperCase()}` 
-                        : `Official Support Ticket #${ticket.id.substring(0,8)} · Status: ${ticket.status.toUpperCase()}`;
+                    convObj.targetRole = req.user.role === 'admin'
+                        ? `Support Ticket #${ticket.id.substring(0,8)} · ${String(ticket.priority || '').toUpperCase()} · ${String(ticket.status || '').toUpperCase()}`
+                        : `Official Support Ticket #${ticket.id.substring(0,8)} · Status: ${String(ticket.status || '').toUpperCase()}`;
                     convObj.supportTicket = ticket;
                 } else {
                     convObj.targetName = '[SUPPORT] Admin Support';
@@ -4947,17 +5981,15 @@ app.get('/api/conversations', requireAuth, async (req, res) => {
                     convObj.supportTicket = null;
                 }
             }
-            
-            // fetch last message
-            const lastMsg = await Message.findOne({ conversationId: conv.id }).sort({ createdAt: -1 });
+
+            const lastMsg = latestMessageByConversation.get(conv.id);
             if (lastMsg) {
                 convObj.lastMessage = lastMsg.message;
                 convObj.lastMessageAt = lastMsg.createdAt;
                 convObj.lastMessageSenderId = lastMsg.senderId;
             }
-            
             return convObj;
-        }));
+        });
         
         res.json(enrichedConversations);
     } catch (err) {
@@ -4999,16 +6031,7 @@ app.get('/api/conversations/:id', requireAuth, async (req, res) => {
 
         if (!conv) return res.status(404).json({ message: "Conversation not found." });
 
-        if (req.user.role !== 'admin') {
-            if (conv.type === 'support') {
-                const ticket = await SupportTicket.findOne({ conversationId: conv.id });
-                if (ticket && ticket.userId !== req.user.id) {
-                    return res.status(403).json({ message: 'Access Denied. Support ticket belongs to another operative.' });
-                }
-            } else if (!conv.participantIds?.includes(req.user.id) && !(conv.teamId && await Team.exists({ id: conv.teamId, memberIds: req.user.id }))) {
-                return res.status(403).json({ message: 'Access Denied.' });
-            }
-        }
+        if (!await canAccessConversation(req.user, conv)) return res.status(403).json({ message: 'Access Denied.' });
         const convObj = conv.toObject();
         if (conv.type === 'direct') {
             const otherUserId = conv.participantIds.find(id => id !== req.user.id);
@@ -5110,24 +6133,7 @@ app.get('/api/conversations/:id/messages', requireAuth, async (req, res) => {
 
         if (!conv) return res.status(404).json({ message: "Conversation missing." });
 
-        if (req.user.role !== 'admin') {
-            const isParticipant = conv.participantIds && conv.participantIds.includes(req.user.id);
-            let isTeamMember = false;
-            if (conv.teamId) {
-                const team = await Team.findOne({ id: conv.teamId, memberIds: req.user.id });
-                if (team) isTeamMember = true;
-            }
-            let isTicketOwner = false;
-            if (conv.type === 'support') {
-                const ticket = await SupportTicket.findOne({ conversationId: conv.id });
-                if (ticket && (ticket.userId === req.user.id)) {
-                    isTicketOwner = true;
-                }
-            }
-            if (!isParticipant && !isTeamMember && !isTicketOwner) {
-                return res.status(403).json({ message: "Access Denied: You do not have clearance for this channel." });
-            }
-        }
+        if (!await canAccessConversation(req.user, conv)) return res.status(403).json({ message: 'Access Denied: You do not have clearance for this channel.' });
 
         const messages = await Message.find({ conversationId: conv.id || convId }).sort({ createdAt: 1 });
         res.json(messages);
@@ -5142,22 +6148,16 @@ app.post('/api/conversations/:id/messages', requireAuth, async (req, res) => {
         if (!message || typeof message !== 'string' || !message.trim()) {
             return res.status(400).json({ message: "Message content cannot be blank." });
         }
+        const attachmentResult = validateConversationAttachments(attachments);
+        if (!attachmentResult.valid) {
+            return res.status(400).json({ message: 'Attachments must be up to five HTTPS links of at most 2048 characters each.' });
+        }
         const convId = req.params.id;
         
         const conv = await Conversation.findOne({ id: convId });
         if (!conv) return res.status(404).json({ message: "Conversation missing." });
 
-        if (req.user.role !== 'admin') {
-            const isParticipant = conv.participantIds && conv.participantIds.includes(req.user.id);
-            let isTeamMember = false;
-            if (conv.teamId) {
-                const team = await Team.findOne({ id: conv.teamId, memberIds: req.user.id });
-                if (team) isTeamMember = true;
-            }
-            if (!isParticipant && !isTeamMember) {
-                return res.status(403).json({ message: "Access Denied." });
-            }
-        }
+        if (!await canAccessConversation(req.user, conv)) return res.status(403).json({ message: 'Access Denied.' });
 
         // 18+ Content Moderation Guard for Admin/Support Transmissions
         const modCheck = detectProhibitedContent(message);
@@ -5179,7 +6179,7 @@ app.post('/api/conversations/:id/messages', requireAuth, async (req, res) => {
             conversationId: convId,
             senderId: req.user.id,
             message,
-            attachments: attachments || [],
+            attachments: attachmentResult.attachments,
             replyTo
         });
 
@@ -5494,18 +6494,9 @@ app.post('/api/admin/settings', requireAuth, requireRole(['admin']), async (req,
 // (Duplicate AI Chat Route Removed)
 
 // --- ANNOUNCEMENTS ---
-app.get('/api/announcements', async (req, res) => {
-    try {
-        const announcements = await Announcement.find({ isActive: true }).sort({ createdAt: -1 });
-        res.json(announcements);
-    } catch (e) {
-        res.json([]);
-    }
-});
-
 app.get('/api/admin/announcements', requireAuth, requireRole(['admin']), async (req, res) => {
     try {
-        const announcements = await Announcement.find().sort({ createdAt: -1 });
+        const announcements = await Announcement.find().sort({ createdAt: -1 }).lean();
         res.json(announcements);
     } catch (e) {
         res.status(500).json({ message: "Failed to fetch announcements." });
@@ -5584,6 +6575,11 @@ app.post('/api/admin/certificates/issue', requireAuth, requireRole(['admin']), a
         const { hackathonId, templateUrl, target, teamId, type } = req.body;
         if (!hackathonId) return res.status(400).json({ message: "Hackathon ID is required." });
 
+        if (templateUrl) {
+            const template = validateCertificateTemplateUrl(templateUrl);
+            if (!template.valid) return res.status(400).json({ message: template.message });
+        }
+
         const hackathon = await Hackathon.findOne({ id: hackathonId });
         if (!hackathon) return res.status(404).json({ message: "Hackathon not found." });
 
@@ -5659,9 +6655,7 @@ app.post('/api/admin/certificates/issue', requireAuth, requireRole(['admin']), a
 });
 
 app.post('/api/admin/certificates/batch', requireAuth, requireRole(['admin']), async (req, res) => {
-    try {
-        res.json({ message: "Batch generation initiated." });
-    } catch (e) { res.status(500).json({ message: "Error" }); }
+    return res.status(501).json({ message: "Batch certificate generation is not implemented. Use the certificate issue workflow." });
 });
 
 // --- NOTIFICATIONS ---
@@ -5684,28 +6678,6 @@ app.patch('/api/notifications/read-all', requireAuth, async (req, res) => {
     }
 });
 
-// --- ANALYTICS ---
-app.get('/api/admin/analytics', requireAuth, requireRole(['admin']), async (req, res) => {
-    try {
-        const prodFilter = { isTest: { $ne: true } };
-        const userCount = await User.countDocuments();
-        const teamCount = await Team.countDocuments(prodFilter);
-        const messageCount = await Message.countDocuments();
-        const hackathonCount = await Hackathon.countDocuments(prodFilter);
-        
-        const teams = await Team.find(prodFilter).sort({ createdAt: -1 }).limit(20);
-        const users = await User.find().sort({ createdAt: -1 }).limit(20);
-        const submissions = await Submission.find().sort({ createdAt: -1 }).limit(20);
-
-        res.json({
-            stats: { userCount, teamCount, messageCount, hackathonCount },
-            stream: { teams, users, submissions }
-        });
-    } catch (e) {
-        res.status(500).json({ message: "Analytics query failed." });
-    }
-});
-
 // --- MENTOR REQUESTS ---
 
 
@@ -5725,12 +6697,22 @@ app.get('/api/gallery/projects', async (req, res) => {
         const galleryProjects = [];
 
         for (const team of teams) {
-            // Find their problem statement
-            const problem = await ProblemStatement.findOne({ id: team.problemStatementId });
+            // Public showcase titles follow the same release rules as the problem catalog.
+            const problemId = team.problemStatementId || team.problemId;
+            const candidate = problemId
+                ? await ProblemStatement.findOne({ id: problemId, isPublished: true, isLocked: { $ne: true } }).select('id title hackathonId').lean()
+                : null;
+            let problem = null;
+            if (candidate && !candidate.hackathonId) {
+                problem = candidate;
+            } else if (candidate && candidate.hackathonId === team.hackathonId) {
+                const event = await Hackathon.findOne({ id: candidate.hackathonId }).select('status isArchived problemRevealMode problemStatementsRevealed startDate').lean();
+                if (event && areProblemStatementsReleased(event)) problem = candidate;
+            }
             galleryProjects.push({
                 teamId: team.id,
                 teamName: team.name,
-                problemTitle: problem ? problem.title : 'Open Innovation',
+                problemTitle: problem?.title || 'Open Innovation',
                 description: team.description || 'Awesome project built at CodeSrijan.',
                 githubLink: team.githubLink || team.repositoryUrl,
                 demoLink: team.demoLink || team.demoUrl,
@@ -5757,23 +6739,9 @@ app.get('/api/leaderboard', async (req, res) => {
         }
         const genuineHackathons = await Hackathon.find(hackathonQuery).select('id name status startDate endDate').lean();
         const genuineHackathonIds = new Set(genuineHackathons.map(h => h.id));
-
-        // 2. Identify teams associated with QA registrations or events
-        const [testRegistrations, genuineRegistrations] = await Promise.all([
-            Registration.find({
-                $or: [
-                    { isTest: true },
-                    { hackathonId: { $regex: /^qa[-_]/i } }
-                ]
-            }).select('teamId').lean(),
-            Registration.find({
-                hackathonId: { $in: Array.from(genuineHackathonIds) },
-                isTest: { $ne: true }
-            }).select('teamId').lean()
-        ]);
-
-        const testTeamIds = new Set(testRegistrations.map(r => r.teamId).filter(Boolean));
-        const genuineTeamIds = new Set(genuineRegistrations.map(r => r.teamId).filter(Boolean));
+        const qaData = await getQaDataAncestry();
+        const testHackathonIds = new Set([...qaData.eventIds, ...qaData.eventRefs.map(String)]);
+        const testTeamIds = new Set(qaData.teamIds);
 
         // 3. Query candidate teams (include all joined teams if requested, or submitted teams)
         const teamFilter = { isTest: { $ne: true } };
@@ -5789,12 +6757,11 @@ app.get('/api/leaderboard', async (req, res) => {
         // Filter out teams that only belong to QA registrations/events and lack genuine registrations
         const eligibleTeams = candidateTeams.filter(t => {
             const hasQaEventRef = (t.hackathonId && /^qa[-_]/i.test(t.hackathonId)) ||
-                                  (t.lockedForHackathonId && /^qa[-_]/i.test(t.lockedForHackathonId));
-            const isLinkedToQaReg = testTeamIds.has(t.id);
-            const hasGenuineReg = genuineTeamIds.has(t.id) || 
-                                  (t.hackathonId && genuineHackathonIds.has(t.hackathonId));
+                                  (t.lockedForHackathonId && /^qa[-_]/i.test(t.lockedForHackathonId)) ||
+                                  testHackathonIds.has(String(t.hackathonId || '')) || testHackathonIds.has(String(t.lockedForHackathonId || ''));
+            const isLinkedToQaReg = testTeamIds.has(String(t.id));
 
-            if ((hasQaEventRef || isLinkedToQaReg) && !hasGenuineReg) {
+            if (hasQaEventRef || isLinkedToQaReg) {
                 return false;
             }
             return true;

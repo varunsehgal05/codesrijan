@@ -89,6 +89,47 @@ function AdminPaymentsPage() {
     const [processingId, setProcessingId] = useState<string | null>(null);
 
     const prevBlobUrlRef = useRef<string | null>(null);
+    const receiptDialogRef = useRef<HTMLDivElement | null>(null);
+    const previouslyFocusedRef = useRef<HTMLElement | null>(null);
+    useEffect(() => {
+        if (!activeReceipt) return;
+        previouslyFocusedRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        const dialog = receiptDialogRef.current;
+        const focusableSelector = 'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+        const firstFocusable = dialog?.querySelector<HTMLElement>(focusableSelector);
+        (firstFocusable || dialog)?.focus();
+
+        const handleDialogKeyDown = (event: KeyboardEvent) => {
+            if (event.key === 'Escape') {
+                event.preventDefault();
+                setActiveReceipt(null);
+                return;
+            }
+            if (event.key !== 'Tab' || !dialog) return;
+            const focusable = Array.from(dialog.querySelectorAll<HTMLElement>(focusableSelector));
+            if (focusable.length === 0) {
+                event.preventDefault();
+                dialog.focus();
+                return;
+            }
+            const first = focusable[0]!;
+            const last = focusable[focusable.length - 1]!;
+            if (event.shiftKey && (document.activeElement === first || !dialog.contains(document.activeElement))) {
+                event.preventDefault();
+                last.focus();
+            } else if (!event.shiftKey && (document.activeElement === last || !dialog.contains(document.activeElement))) {
+                event.preventDefault();
+                first.focus();
+            }
+        };
+        document.addEventListener('keydown', handleDialogKeyDown);
+        return () => {
+            document.removeEventListener('keydown', handleDialogKeyDown);
+            previouslyFocusedRef.current?.focus();
+            previouslyFocusedRef.current = null;
+        };
+    }, [activeReceipt]);
+
     useEffect(() => {
         if (prevBlobUrlRef.current && prevBlobUrlRef.current.startsWith('blob:') && prevBlobUrlRef.current !== receiptBlobUrl) {
             URL.revokeObjectURL(prevBlobUrlRef.current);
@@ -197,9 +238,11 @@ function AdminPaymentsPage() {
         setProcessingId(reg.id);
         try {
             const token = localStorage.getItem("codesrijan_auth_token");
+            const reAudit = reg.paymentStatus === 'verified' || reg.paymentStatus === 'rejected';
             await axios.post(`${API_URL}/admin/payments/${reg.id}/review`, {
                 decision: 'approve',
-                reason: 'Payment verified and cleared by Administrator'
+                reason: reAudit ? 'Payment re-audited and cleared by Administrator' : 'Payment verified and cleared by Administrator',
+                ...(reAudit ? { reAudit: true } : {})
             }, {
                 headers: { Authorization: `Bearer ${token}` }
             });
@@ -226,9 +269,11 @@ function AdminPaymentsPage() {
         setProcessingId(rejectingReg.id);
         try {
             const token = localStorage.getItem("codesrijan_auth_token");
+            const reAudit = rejectingReg.paymentStatus === 'verified' || rejectingReg.paymentStatus === 'rejected';
             await axios.post(`${API_URL}/admin/payments/${rejectingReg.id}/review`, {
                 decision: 'reject',
-                reason: rejectReason.trim()
+                reason: rejectReason.trim(),
+                ...(reAudit ? { reAudit: true } : {})
             }, {
                 headers: { Authorization: `Bearer ${token}` }
             });
@@ -605,13 +650,13 @@ function AdminPaymentsPage() {
             {/* Receipt Modal */}
             {activeReceipt && (
                 <div className="fixed inset-0 bg-black/90 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-                    <div className="bg-zinc-950 border-4 border-electric-blue max-w-3xl w-full max-h-[94vh] flex flex-col p-6 space-y-4 shadow-[8px_8px_0px_0px_rgba(0,53,213,1)]">
+                    <div ref={receiptDialogRef} role="dialog" aria-modal="true" aria-labelledby="receipt-dialog-title" tabIndex={-1} className="bg-zinc-950 border-4 border-electric-blue max-w-3xl w-full max-h-[94vh] flex flex-col p-6 space-y-4 shadow-[8px_8px_0px_0px_rgba(0,53,213,1)] outline-none">
                         {/* Modal Header */}
                         <div className="flex items-start justify-between border-b-2 border-zinc-800 pb-3">
                             <div className="space-y-1">
                                 <div className="flex items-center gap-2">
                                     <span className="material-symbols-outlined text-electric-blue text-xl">verified_user</span>
-                                    <h3 className="font-black text-white uppercase text-base tracking-wide">
+                                    <h3 id="receipt-dialog-title" className="font-black text-white uppercase text-base tracking-wide">
                                         Protected Payment Receipt
                                     </h3>
                                     {activeReceipt.reg.isTest && (
@@ -1105,7 +1150,7 @@ function AdminPaymentsPage() {
                             <div className="flex justify-between items-center">
                                 <span className="text-zinc-400 uppercase text-[11px]">Primary Operative:</span>
                                 <span className="font-bold text-white">
-                                    {confirmingApproveReg.userName || confirmingApproveReg.userId}
+                                    {confirmingApproveReg.rosterMembers?.find(member => member.userId === confirmingApproveReg.userId)?.name || confirmingApproveReg.userId}
                                 </span>
                             </div>
                             <div className="flex justify-between items-center">
@@ -1123,7 +1168,7 @@ function AdminPaymentsPage() {
                             <div className="flex justify-between items-center border-t border-zinc-800 pt-2">
                                 <span className="text-zinc-400 uppercase text-[11px]">Transaction UTR:</span>
                                 <span className="font-mono text-zinc-200 font-bold bg-black px-2 py-0.5 border border-zinc-800 text-[11px]">
-                                    {confirmingApproveReg.transactionReference || confirmingApproveReg.paymentDetails?.utr || 'DIRECT VERIFICATION'}
+                                    {confirmingApproveReg.transactionReference || 'DIRECT VERIFICATION'}
                                 </span>
                             </div>
                         </div>

@@ -25,7 +25,7 @@ export function Footer() {
                         </p>
                         <div className="inline-flex items-center gap-2 bg-[#060a14] border border-zinc-700 px-2.5 py-1 text-[11px] font-bold text-emerald-400">
                             <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-                            <span>MAINFRAME LIVE // 99.98% UPTIME</span>
+                            <span>CODESRIJAN COMMUNITY PLATFORM</span>
                         </div>
                     </div>
 
@@ -77,7 +77,7 @@ export function Footer() {
                         <span className="px-2 py-0.5 bg-zinc-900 border border-zinc-700 text-zinc-300">
                             ZERO-BUDGET ARCHITECTURE
                         </span>
-                        <span className="text-electric-blue">SECURE AES-256</span>
+                        <span className="text-electric-blue">HTTPS ENABLED</span>
                     </div>
                 </div>
             </div>

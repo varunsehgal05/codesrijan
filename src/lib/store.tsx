@@ -16,6 +16,60 @@ axios.interceptors.request.use((config) => {
     return config;
 }, (error) => Promise.reject(error));
 
+const withTransientGetRetry = async <T,>(request: () => Promise<T>, retries = 2): Promise<T> => {
+    for (let attempt = 0; ; attempt++) {
+        try {
+            return await request();
+        } catch (error: any) {
+            const status = error?.response?.status;
+            const retryable = !axios.isCancel(error)
+                && error?.code !== "ERR_CANCELED"
+                && (axios.isAxiosError(error)
+                    ? (!error.response || status === 429 || status >= 500)
+                    : false);
+            if (!retryable || attempt >= retries) throw error;
+            await new Promise((resolve) => setTimeout(resolve, 400 * (2 ** attempt)));
+        }
+    }
+};
+
+// React StrictMode replays mount effects in development and during hydration.
+// Share an in-flight session check so one replay cannot duplicate auth traffic.
+const sessionBootstrapRequests = new Map<string, Promise<any>>();
+const getSessionGeneration = () => typeof window !== "undefined"
+    ? Number((window as any).__codesrijanSessionGeneration || 0)
+    : 0;
+const getSessionBootstrapRegistry = () => typeof window !== "undefined"
+    ? (((window as any).__codesrijanSessionBootstrapRequests ??= sessionBootstrapRequests) as Map<string, Promise<any>>)
+    : sessionBootstrapRequests;
+const advanceSessionGeneration = () => {
+    if (typeof window !== "undefined") (window as any).__codesrijanSessionGeneration = getSessionGeneration() + 1;
+    getSessionBootstrapRegistry().clear();
+};
+const getSessionBootstrap = (token: string) => {
+    // Keep a browser-wide registry as well: hydration can briefly load the
+    // provider from separate client chunks, which would otherwise duplicate
+    // the same bootstrap despite each module having its own Map.
+    const registry = getSessionBootstrapRegistry();
+    const requestKey = `${getSessionGeneration()}:${token}`;
+    const existing = registry.get(requestKey);
+    if (existing) return existing;
+
+    const request = withTransientGetRetry(() => axios.get(`${API_URL}/auth/me`, {
+        headers: { Authorization: `Bearer ${token}` },
+        timeout: 8000
+    }));
+    registry.set(requestKey, request);
+    // Keep the settled result for this token. StrictMode and hydration can
+    // replay the mount effect after the request settles; clearing immediately
+    // would turn that replay into another auth request (and race token cleanup).
+    if (registry.size > 8) {
+        const oldestToken = registry.keys().next().value;
+        if (oldestToken && oldestToken !== requestKey) registry.delete(oldestToken);
+    }
+    return request;
+};
+
 const USER_CACHE_KEY = "codesrijan_user";
 export const getCachedUser = (): User | null => {
     try {
@@ -57,13 +111,13 @@ export const getCachedState = (): any => {
 export const persistCache = (data: any) => {
     try {
         if (typeof localStorage === 'undefined') return;
-        const toSave = {
-            users: data.users || [],
-            teams: data.teams || [],
-            problems: data.problems || [],
-            hackathons: data.hackathons || [],
-            _cachedAt: Date.now()
-        };
+        const raw = localStorage.getItem(CACHE_KEY);
+        const previous = raw ? JSON.parse(raw) : {};
+        const toSave = { ...previous };
+        for (const key of ['users', 'teams', 'problems', 'hackathons']) {
+            if (Object.prototype.hasOwnProperty.call(data, key)) toSave[key] = data[key];
+        }
+        toSave._cachedAt = Date.now();
         localStorage.setItem(CACHE_KEY, JSON.stringify(toSave));
     } catch {
         // Ignore storage quotas
@@ -130,6 +184,7 @@ export interface Team {
     adminNote?: string;
     conversationId?: string;
     isTest?: boolean;
+    isLocked?: boolean;
 }
 
 export function resolveUserTeam(teams: Team[] | undefined | null, currentUser: User | undefined | null): Team | undefined {
@@ -139,7 +194,7 @@ export function resolveUserTeam(teams: Team[] | undefined | null, currentUser: U
         Boolean(t) && (
             (currentUser.teamId && t.id === currentUser.teamId) || 
             (uid && t.leaderId === uid) || 
-            (uid && (t as any)._id === currentUser.teamId) ||
+            (currentUser.teamId && (t as any)._id === currentUser.teamId) ||
             (Array.isArray(t.memberIds) && Boolean(uid) && t.memberIds.includes(uid!)) ||
             (Array.isArray(t.members) && Boolean(uid) && t.members.includes(uid!))
         )
@@ -223,6 +278,8 @@ interface StoreState {
     tasks: any[];
     evaluations: any[];
     isLoaded: boolean;
+    authError: string | null;
+    teamsError: string | null;
 }
 
 interface StoreContextType extends StoreState {
@@ -231,11 +288,11 @@ interface StoreContextType extends StoreState {
     verifyEmail: (userId: string, code: string) => Promise<EmailVerificationResult>;
     logout: () => void;
     createTeam: (name: string, leaderId: string, hackathonId: string, problemStatementId: string) => void;
-    joinTeam: (teamId: string, userId: string) => void;
+    joinTeam: (teamCode: string) => Promise<void>;
     assignProblem: (teamId: string, problemId: string) => void;
     submitProject: (teamId: string, repositoryUrl: string, demoUrl: string) => void;
     addChatMessage: (msg: Omit<ChatMessage, "id" | "timestamp">) => void;
-    refetchData: () => Promise<void>;
+    refetchData: (knownUser?: User) => Promise<void>;
 }
 
 const AppStoreContext = createContext<StoreContextType | null>(null);
@@ -252,7 +309,9 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
             registrations: [],
             tasks: [],
             evaluations: [],
-            isLoaded: false
+            isLoaded: false,
+            authError: null,
+            teamsError: null,
         };
     });
 
@@ -260,19 +319,20 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
         const cachedUser = typeof window !== 'undefined' ? getCachedUser() : null;
         const rawToken = typeof localStorage !== 'undefined' ? localStorage.getItem("codesrijan_auth_token") : null;
         const storedToken = (rawToken && rawToken.trim() && rawToken !== 'null' && rawToken !== 'undefined') ? rawToken.trim() : null;
-        const cachedPlatform = typeof window !== 'undefined' ? getCachedState() : {};
+        const lightweightRole = cachedUser?.role === "judge" || cachedUser?.role === "mentor";
+        const shouldReadCachedPlatform = typeof window !== 'undefined' && !lightweightRole && (!storedToken || Boolean(cachedUser));
+        const cachedPlatform = shouldReadCachedPlatform ? getCachedState() : {};
 
         setState(prev => ({
             ...prev,
             currentUser: storedToken ? cachedUser : null,
-            users: Array.isArray(cachedPlatform.users) ? cachedPlatform.users : prev.users,
-            teams: Array.isArray(cachedPlatform.teams) ? cachedPlatform.teams : prev.teams,
+            users: storedToken && !lightweightRole && Array.isArray(cachedPlatform.users) ? cachedPlatform.users : [],
+            teams: storedToken && Array.isArray(cachedPlatform.teams) ? cachedPlatform.teams : [],
             problems: Array.isArray(cachedPlatform.problems) ? cachedPlatform.problems : prev.problems,
             hackathons: Array.isArray(cachedPlatform.hackathons) ? cachedPlatform.hackathons : prev.hackathons,
             isLoaded: storedToken ? !!cachedUser : true
         }));
 
-        void refetchData();
     }, []);
 
     useEffect(() => {
@@ -313,37 +373,85 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
         };
     }, [state.currentUser?.teamId]);
 
-    const refetchData = async () => {
+    const refetchData = async (knownUser?: User) => {
+        const requestGeneration = getSessionGeneration();
+        let requestToken: string | null = null;
         try {
             const rawToken = typeof localStorage !== 'undefined' ? localStorage.getItem("codesrijan_auth_token") : null;
             const token = (rawToken && rawToken.trim() && rawToken !== 'null' && rawToken !== 'undefined') ? rawToken.trim() : null;
+            requestToken = token;
+            const isRequestCurrent = () => getSessionGeneration() === requestGeneration
+                && (typeof localStorage === 'undefined'
+                    ? token === null
+                    : (localStorage.getItem("codesrijan_auth_token")?.trim() || null) === token);
             const authHeader = token ? { headers: { Authorization: `Bearer ${token}` }, timeout: 6000 } : { timeout: 6000 };
 
-            // Fire main core endpoints in parallel for maximum performance with auth token
-            const [meRes, usersRes, teamsRes, problemsRes, hackathonsRes] = await Promise.allSettled([
-                token ? axios.get(`${API_URL}/auth/me`, authHeader) : Promise.reject(new Error("No token")),
-                axios.get(`${API_URL}/users`, authHeader),
-                axios.get(`${API_URL}/teams`, authHeader),
-                axios.get(`${API_URL}/problems`, authHeader),
-                axios.get(`${API_URL}/hackathons`, authHeader)
-            ]);
+            // A guard retry with no cached identity must resolve the session
+            // before loading any dashboard collections. This avoids delaying
+            // role recovery on unrelated endpoints and prevents a Judge or
+            // Mentor retry from requesting the global user directory.
+            if (token && !knownUser && !state.currentUser) {
+                try {
+                    const meRes = await withTransientGetRetry(() => axios.get(`${API_URL}/auth/me`, authHeader));
+                    if (!isRequestCurrent()) return;
+                    const recoveredUser = meRes.data?.user as User | undefined;
+                    if (!recoveredUser) throw new Error("Session response did not include a user.");
 
-            let nextUser = null;
-            if (meRes.status === 'fulfilled' && meRes.value.data?.user) {
-                nextUser = meRes.value.data.user;
-                setCachedUser(nextUser);
-            } else if (meRes.status === 'rejected' && token) {
-                const err = meRes.reason;
-                if (err?.response?.status === 401 || err?.response?.status === 403) {
-                    localStorage.removeItem("codesrijan_auth_token");
-                    setCachedUser(null);
+                    setCachedUser(recoveredUser);
+                    setState(prev => isRequestCurrent()
+                        ? { ...prev, currentUser: recoveredUser, isLoaded: true, authError: null, teamsError: null }
+                        : prev);
+                    void refetchData(recoveredUser);
+                    return;
+                } catch (error: any) {
+                    if (!isRequestCurrent()) return;
+                    if (error?.response?.status === 401 || error?.response?.status === 403) {
+                        localStorage.removeItem("codesrijan_auth_token");
+                        advanceSessionGeneration();
+                        const nextGeneration = getSessionGeneration();
+                        setCachedUser(null);
+                        setState(prev => getSessionGeneration() === nextGeneration && !localStorage.getItem("codesrijan_auth_token")
+                            ? { ...prev, currentUser: null, isLoaded: true, authError: null, teamsError: null }
+                            : prev);
+                        return;
+                    }
+                    setState(prev => isRequestCurrent()
+                        ? { ...prev, currentUser: null, isLoaded: true, authError: "We couldn't verify your session because the service is temporarily unavailable. Retry the connection." }
+                        : prev);
+                    return;
                 }
             }
 
-            const usersData = usersRes.status === 'fulfilled' ? usersRes.value.data : [];
-            const teamsData = teamsRes.status === 'fulfilled' ? teamsRes.value.data : [];
-            const problemsData = problemsRes.status === 'fulfilled' ? problemsRes.value.data : [];
-            const hackathonsData = hackathonsRes.status === 'fulfilled' ? hackathonsRes.value.data : [];
+            // Fire main core endpoints in parallel for maximum performance with auth token
+            const roleForSync = knownUser?.role ?? state.currentUser?.role;
+            const loadUsers = Boolean(token && roleForSync !== "judge" && roleForSync !== "mentor");
+            const [meRes, usersRes, teamsRes, problemsRes, hackathonsRes] = await Promise.allSettled([
+                knownUser ? Promise.resolve({ data: { user: knownUser } }) : token ? withTransientGetRetry(() => axios.get(`${API_URL}/auth/me`, authHeader)) : Promise.reject(new Error("No token")),
+                loadUsers ? withTransientGetRetry(() => axios.get(`${API_URL}/users`, authHeader)) : Promise.resolve({ data: [] }),
+                token ? withTransientGetRetry(() => axios.get(`${API_URL}/teams`, authHeader)) : Promise.reject(new Error("No token")),
+                withTransientGetRetry(() => axios.get(`${API_URL}/problems`, authHeader)),
+                withTransientGetRetry(() => axios.get(`${API_URL}/hackathons`, authHeader))
+            ]);
+
+            let nextUser = null;
+            let sessionIsValid = Boolean(token);
+            if (meRes.status === 'fulfilled' && meRes.value.data?.user) {
+                nextUser = meRes.value.data.user;
+            } else if (meRes.status === 'rejected' && token) {
+                const err = meRes.reason;
+                if (err?.response?.status === 401 || err?.response?.status === 403) {
+                    sessionIsValid = false;
+                }
+            }
+            const authError = token && meRes.status === 'rejected'
+                && meRes.reason?.response?.status !== 401
+                && meRes.reason?.response?.status !== 403
+                ? "We couldn't verify your session because the service is temporarily unavailable. Retry the connection." : null;
+
+            const usersData = usersRes.status === 'fulfilled' && Array.isArray(usersRes.value.data) ? usersRes.value.data : undefined;
+            const teamsData = teamsRes.status === 'fulfilled' && Array.isArray(teamsRes.value.data) ? teamsRes.value.data : undefined;
+            const problemsData = problemsRes.status === 'fulfilled' && Array.isArray(problemsRes.value.data) ? problemsRes.value.data : undefined;
+            const hackathonsData = hackathonsRes.status === 'fulfilled' && Array.isArray(hackathonsRes.value.data) ? hackathonsRes.value.data : undefined;
 
             // Secondary role-specific parallel fetches
             const secondaryPromises: Promise<any>[] = [];
@@ -377,38 +485,90 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
 
             const [tasksRes, regRes, evalRes] = await Promise.all(secondaryPromises);
 
-            persistCache({
-                users: usersData.length ? usersData : undefined,
-                teams: teamsData.length ? teamsData : undefined,
-                problems: problemsData.length ? problemsData : undefined,
-                hackathons: hackathonsData.length ? hackathonsData : undefined
-            });
+            // A newer login/logout may have happened while any of the core or
+            // role-specific requests were pending. Never let an older sync
+            // repopulate cache or replace the newer account's state.
+            if (!isRequestCurrent()) return;
 
-            const finalTeams = teamsData.length ? teamsData : prev.teams;
-            let syncUser = nextUser ? nextUser : (token ? prev.currentUser : null);
-            if (syncUser) {
-                const resolvedTeam = resolveUserTeam(finalTeams, syncUser);
-                if (resolvedTeam && (!syncUser.teamId || syncUser.teamId !== resolvedTeam.id)) {
-                    syncUser = { ...syncUser, teamId: resolvedTeam.id };
-                    setCachedUser(syncUser);
-                }
+            if (meRes.status === 'fulfilled' && nextUser) {
+                setCachedUser(nextUser);
+            } else if (token && !sessionIsValid) {
+                localStorage.removeItem("codesrijan_auth_token");
+                setCachedUser(null);
             }
 
+            const tokenNow = typeof localStorage !== 'undefined'
+                ? localStorage.getItem("codesrijan_auth_token")?.trim()
+                : null;
+            const aSessionStartedAfterPublicRefresh = !token && Boolean(tokenNow && tokenNow !== "null" && tokenNow !== "undefined");
+
+            if ((nextUser?.role ?? roleForSync) !== "judge" && (nextUser?.role ?? roleForSync) !== "mentor") {
+                persistCache({
+                    ...(sessionIsValid ? {} : { users: [], teams: [] }),
+                    ...(sessionIsValid && usersData !== undefined ? { users: usersData } : {}),
+                    ...(sessionIsValid && teamsData !== undefined ? { teams: teamsData } : {}),
+                    ...(problemsData !== undefined ? { problems: problemsData } : {}),
+                    ...(hackathonsData !== undefined ? { hackathons: hackathonsData } : {})
+                });
+            }
+
+            setState(prev => {
+                // React may defer this updater until after a session change.
+                if (getSessionGeneration() !== requestGeneration
+                    || (typeof localStorage !== 'undefined'
+                        && (localStorage.getItem("codesrijan_auth_token")?.trim() || null) !== (sessionIsValid ? token : null))) {
+                    return prev;
+                }
+                // A public sync may have started before browser storage became
+                // available during hydration. It must not mark an in-flight
+                // authenticated bootstrap as complete or replace its errors.
+                if (aSessionStartedAfterPublicRefresh) {
+                    return {
+                        ...prev,
+                        problems: problemsData ?? prev.problems,
+                        hackathons: hackathonsData ?? prev.hackathons,
+                    };
+                }
+                const finalTeams = sessionIsValid ? (teamsData ?? prev.teams) : [];
+                let syncUser = nextUser ? nextUser : (sessionIsValid ? prev.currentUser : null);
+                if (syncUser) {
+                    const resolvedTeam = resolveUserTeam(finalTeams, syncUser);
+                    if (resolvedTeam && (!syncUser.teamId || syncUser.teamId !== resolvedTeam.id)) {
+                        syncUser = { ...syncUser, teamId: resolvedTeam.id };
+                        setCachedUser(syncUser);
+                    }
+                }
+
+                return {
+                    ...prev,
+                    users: sessionIsValid ? (usersData ?? prev.users) : [],
+                    teams: finalTeams,
+                    problems: problemsData ?? prev.problems,
+                    hackathons: hackathonsData ?? prev.hackathons,
+                    registrations: sessionIsValid ? (regRes.data || prev.registrations) : [],
+                    tasks: sessionIsValid ? (tasksRes.data || prev.tasks) : [],
+                    evaluations: sessionIsValid ? (evalRes.data || prev.evaluations) : [],
+                    currentUser: syncUser,
+                    isLoaded: true,
+                    // A tokenless background/public refresh must not erase a
+                    // session error set by the bootstrap request that failed.
+                    authError: token ? authError : prev.authError,
+                    teamsError: token && teamsRes.status === 'rejected'
+                        ? "Squad data is temporarily unavailable. Retry before changing squad details."
+                        : null,
+                };
+            });
+        } catch (e) {
+            const currentToken = typeof localStorage !== 'undefined'
+                ? (localStorage.getItem("codesrijan_auth_token")?.trim() || null)
+                : null;
+            if (getSessionGeneration() !== requestGeneration || currentToken !== requestToken) return;
+            console.warn("Failed to complete background sync from Node API", e);
             setState(prev => ({
                 ...prev,
-                users: usersData.length ? usersData : prev.users,
-                teams: finalTeams,
-                problems: problemsData.length ? problemsData : prev.problems,
-                hackathons: hackathonsData.length ? hackathonsData : prev.hackathons,
-                registrations: regRes.data || prev.registrations,
-                tasks: tasksRes.data || prev.tasks,
-                evaluations: evalRes.data || prev.evaluations,
-                currentUser: syncUser,
-                isLoaded: true
+                isLoaded: true,
+                authError: prev.currentUser ? prev.authError : "We couldn't verify your session because the service is temporarily unavailable. Retry the connection.",
             }));
-        } catch (e) {
-            console.warn("Failed to complete background sync from Node API", e);
-            setState(prev => ({ ...prev, isLoaded: true }));
         }
     };
 
@@ -417,42 +577,47 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
         const rawToken = typeof localStorage !== 'undefined' ? localStorage.getItem("codesrijan_auth_token") : null;
         const storedToken = (rawToken && rawToken.trim() && rawToken !== 'null' && rawToken !== 'undefined') ? rawToken.trim() : null;
 
-        // First instantly load from local cache if present
-        const cached = getCachedState();
-        if (cached.hackathons && cached.hackathons.length > 0) {
-            setState(prev => ({
-                ...prev,
-                ...cached
-            }));
-        }
-
         if (storedToken) {
             const loadWithToken = async () => {
+                const requestGeneration = getSessionGeneration();
+                const isBootstrapRequestCurrent = () => getSessionGeneration() === requestGeneration
+                    && localStorage.getItem("codesrijan_auth_token")?.trim() === storedToken;
                 try {
-                    const meRes = await axios.get(`${API_URL}/auth/me`, {
-                        headers: { Authorization: `Bearer ${storedToken}` },
-                        timeout: 8000
-                    });
+                    const meRes = await getSessionBootstrap(storedToken);
+
+                    // Ignore a late response after logout or account switch.
+                    if (!isBootstrapRequestCurrent()) return;
 
                     const user = meRes.data.user;
                     setCachedUser(user);
                     // Set user & mark loaded immediately for instant UI render
-                    setState(prev => ({ ...prev, currentUser: user, isLoaded: true }));
+                    setState(prev => isBootstrapRequestCurrent()
+                        ? ({ ...prev, currentUser: user, isLoaded: true, authError: null, teamsError: null })
+                        : prev);
                     
                     // Fetch auxiliary collections asynchronously in background
-                    void refetchData();
+                    void refetchData(user);
                 } catch (e: any) {
+                    // A stale request must never clear or overwrite a newer session.
+                    if (!isBootstrapRequestCurrent()) return;
                     if (e.response?.status === 401 || e.response?.status === 403) {
                         // Stale or expired token - purge quietly without alarming console error
                         localStorage.removeItem("codesrijan_auth_token");
+                        advanceSessionGeneration();
                         setCachedUser(null);
-                        setState(prev => ({ ...prev, currentUser: null, isLoaded: true }));
+                        setState(prev => getSessionGeneration() === requestGeneration + 1
+                            && !localStorage.getItem("codesrijan_auth_token")
+                            ? ({ ...prev, currentUser: null, isLoaded: true, authError: null, teamsError: null })
+                            : prev);
                     } else {
                         console.warn("Network error verifying session, server might be spinning up. Keeping token intact.");
                         // CRITICAL: Always mark loaded so UI unblocks and never freezes indefinitely
-                        setState(prev => ({ ...prev, isLoaded: true }));
+                        setState(prev => isBootstrapRequestCurrent() ? ({
+                            ...prev,
+                            isLoaded: true,
+                            authError: "We couldn't verify your session because the service is temporarily unavailable. Retry the connection.",
+                        }) : prev);
                     }
-                    void refetchData();
                 }
             };
             void loadWithToken();
@@ -460,7 +625,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
             // Fresh unauthenticated visitor - clear any malformed token and load public state
             localStorage.removeItem("codesrijan_auth_token");
             setCachedUser(null);
-            setState(prev => ({ ...prev, currentUser: null, isLoaded: true }));
+            setState(prev => ({ ...prev, currentUser: null, isLoaded: true, authError: null, teamsError: null }));
             void refetchData();
         }
     }, []);
@@ -498,6 +663,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
                     const userCredential = await signInWithEmailAndPassword(auth, email, password);
                     const idToken = await userCredential.user.getIdToken();
                     
+                    advanceSessionGeneration();
                     localStorage.setItem("codesrijan_auth_token", idToken);
                     const meRes = await axios.get(`${API_URL}/auth/me`, {
                         headers: { Authorization: `Bearer ${idToken}` },
@@ -506,8 +672,9 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
 
                     const u = meRes.data.user;
                     setCachedUser(u);
-                    setState(prev => ({ ...prev, currentUser: u }));
+                    setState(prev => ({ ...prev, currentUser: u, authError: null, teamsError: null }));
                     socket.disconnect().connect();
+                    await refetchData(u);
                     return u;
                 } catch (fbErr: any) {
                     console.warn("Firebase Client Auth bypass/fallback to Express API:", fbErr.message);
@@ -522,14 +689,23 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
 
             const { user: u, token } = res.data;
             setCachedUser(u);
-            setState(prev => ({ ...prev, currentUser: u }));
+            setState(prev => ({ ...prev, currentUser: u, authError: null, teamsError: null }));
+            advanceSessionGeneration();
             localStorage.setItem("codesrijan_auth_token", token);
             socket.disconnect().connect();
+            await refetchData(u);
             return u;
         } catch (e: any) {
             console.error("Login failed", e.response?.status || "network error");
             if (e.message && e.message.includes("verification_required")) throw e;
-            throw new Error(e.response?.data?.message || "Authentication failed. Connection to server refused.");
+            const serverMessage = e.response?.data?.message;
+            if (typeof serverMessage === "string" && serverMessage.trim()) {
+                throw new Error(serverMessage);
+            }
+            if (e.request && !e.response) {
+                throw new Error("Unable to reach the authentication service. Check your connection and try again.");
+            }
+            throw new Error("Unable to sign in. Please try again.");
         }
     };
 
@@ -549,9 +725,11 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
             const { user: u, token } = res.data;
             if (u && token) {
                 setCachedUser(u);
-                setState(prev => ({ ...prev, currentUser: u }));
+                setState(prev => ({ ...prev, currentUser: u, authError: null, teamsError: null }));
+                advanceSessionGeneration();
                 localStorage.setItem("codesrijan_auth_token", token);
                 socket.disconnect().connect();
+                await refetchData();
             }
             return res.data;
         } catch (e: any) {
@@ -564,9 +742,21 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
             socket.disconnect();
         } catch {}
         setCachedUser(null);
-        setState(prev => ({ ...prev, currentUser: null }));
+        setState(prev => ({
+            ...prev,
+            currentUser: null,
+            users: [],
+            teams: [],
+            registrations: [],
+            tasks: [],
+            evaluations: [],
+            isLoaded: true,
+            authError: null,
+            teamsError: null,
+        }));
         try {
             localStorage.removeItem("codesrijan_auth_token");
+            advanceSessionGeneration();
             localStorage.removeItem("codesrijan_user");
             localStorage.removeItem("codesrijan_cached_user");
             sessionStorage.clear();
@@ -606,14 +796,21 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
         }
     };
 
-    const joinTeam = async (inviteId: string) => {
+    const joinTeam = async (teamCode: string) => {
         try {
-            await axios.post(`${API_URL}/teams/accept-invite/${inviteId}`);
+            const rawToken = typeof localStorage !== 'undefined' ? localStorage.getItem("codesrijan_auth_token") : null;
+            const token = rawToken?.trim();
+            await axios.post(`${API_URL}/teams/join`, { teamCode: teamCode.trim() }, {
+                headers: token ? { Authorization: `Bearer ${token}` } : {}
+            });
             await refetchData();
-            const meRes = await axios.get(`${API_URL}/auth/me`);
-            setState(prev => ({ ...prev, currentUser: meRes.data.user }));
+            const meRes = await axios.get(`${API_URL}/auth/me`, {
+                headers: token ? { Authorization: `Bearer ${token}` } : {}
+            });
+            setState(prev => ({ ...prev, currentUser: meRes.data.user, authError: null, teamsError: null }));
         } catch (e: any) {
             console.error("Join Team Error:", e.response?.data || e);
+            throw e;
         }
     };
 

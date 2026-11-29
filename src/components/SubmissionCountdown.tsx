@@ -264,6 +264,17 @@ export function SubmissionCountdown({ targetEvent, className = "" }: SubmissionC
             );
         }
 
+        if (!countdown.isConfigured) {
+            return (
+                <div className="flex flex-col items-center lg:items-end gap-1.5 w-full">
+                    <span className="text-xs font-mono text-zinc-300">Schedule awaiting confirmation</span>
+                    <Link to="/hackathons" className="font-mono font-bold text-sm text-white underline">
+                        View official event details →
+                    </Link>
+                </div>
+            );
+        }
+
         if (isPaymentUnderReview) {
             return (
                 <div className="flex flex-col items-center lg:items-end gap-1.5 w-full">

@@ -8,6 +8,7 @@ export function ChatBotWidget() {
     const { currentUser, hackathons = [], teams = [] } = useAppStore();
     const apiBaseUrl = (import.meta.env.VITE_API_URL ? (import.meta.env.VITE_API_URL.endsWith('/api') ? import.meta.env.VITE_API_URL : import.meta.env.VITE_API_URL + '/api') : 'https://codesrijan-api-6tfr.onrender.com/api');
     const routerState = useRouterState();
+    const isDenseEventRoute = ["/problems", "/hackathons"].includes(routerState.location.pathname);
     const [isOpen, setIsOpen] = useState(false);
     const [isReady, setIsReady] = useState(false);
     useEffect(() => setIsReady(true), []);
@@ -209,7 +210,12 @@ export function ChatBotWidget() {
     };
 
     return (
-        <div className="fixed bottom-24 right-6 sm:bottom-28 sm:right-8 z-[100] flex flex-col items-end pointer-events-none">
+        <div className={`${isDenseEventRoute
+            ? "relative w-full justify-end px-4 py-4"
+            : isOpen
+                ? "fixed bottom-4 right-4 z-[100] sm:bottom-28 sm:right-8"
+                : "relative w-full justify-end px-4 py-4 sm:fixed sm:z-[100] sm:w-auto sm:bottom-28 sm:right-8 sm:px-0 sm:py-0"
+            } flex flex-col items-end pointer-events-none`}>
             {isOpen && (
                 <div className="bg-surface brutal-border brutal-shadow-lg w-[min(380px,calc(100vw-2rem))] h-[min(500px,calc(100dvh-9rem))] mb-4 flex flex-col overflow-hidden pointer-events-auto">
                     {/* Header */}

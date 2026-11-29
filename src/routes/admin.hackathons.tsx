@@ -1,9 +1,10 @@
 import { toast } from "react-hot-toast";
-import { createFileRoute, Link } from "@tanstack/react-router";
+import { createFileRoute, Link, Outlet, useRouterState } from "@tanstack/react-router";
 import { useState, useEffect, useMemo } from "react";
 import axios from "axios";
 import { useAppStore } from "../lib/store";
 import { API_BASE } from "../lib/utils";
+import { getRegistrationWindowState } from "../lib/registrationWindow";
 
 export const Route = createFileRoute("/admin/hackathons")({
     component: AdminHackathons,
@@ -29,8 +30,10 @@ interface ProblemDraft {
 }
 
 export default function AdminHackathons() {
+    const routePath = useRouterState({ select: (state) => state.location.pathname });
     const { hackathons: storeHackathons, refetchData } = useAppStore();
     const [adminHackathons, setAdminHackathons] = useState<any[]>([]);
+    const [problemCounts, setProblemCounts] = useState<Record<string, number> | null>(null);
     const [isLoading, setIsLoading] = useState(true);
     const [loadingId, setLoadingId] = useState<string | null>(null);
     const [statusMsg, setStatusMsg] = useState<{ type: "success" | "error"; text: string } | null>(null);
@@ -116,6 +119,17 @@ export default function AdminHackathons() {
 
     useEffect(() => {
         fetchAdminHackathons();
+        const token = localStorage.getItem("codesrijan_auth_token");
+        axios.get(`${API_BASE}/admin/problems`, {
+            headers: token ? { Authorization: `Bearer ${token}` } : {},
+        }).then(({ data }) => {
+            if (!Array.isArray(data)) return;
+            const counts: Record<string, number> = {};
+            for (const problem of data) {
+                if (typeof problem?.hackathonId === "string") counts[problem.hackathonId] = (counts[problem.hackathonId] || 0) + 1;
+            }
+            setProblemCounts(counts);
+        }).catch(() => setProblemCounts(null));
     }, []);
 
     const hackathonsList = useMemo(() => {
@@ -136,11 +150,12 @@ export default function AdminHackathons() {
                     (h.mode || "").toLowerCase().includes(q);
 
                 const normalizedStatus = (h.status || "draft").toLowerCase();
+                const registrationState = h.registrationWindowState || getRegistrationWindowState(h);
                 const matchesStatus =
                     statusFilter === "all" ||
                     (statusFilter === "draft" && normalizedStatus === "draft") ||
-                    (statusFilter === "registration_open" && normalizedStatus === "registration_open") ||
-                    (statusFilter === "registration_closed" && normalizedStatus === "registration_closed") ||
+                    (statusFilter === "registration_open" && registrationState === "open") ||
+                    (statusFilter === "registration_closed" && (registrationState === "closed" || registrationState === "status_closed")) ||
                     (statusFilter === "active" && (normalizedStatus === "submission_open" || normalizedStatus === "active")) ||
                     (statusFilter === "evaluation" && normalizedStatus === "evaluation") ||
                     (statusFilter === "completed" && normalizedStatus === "completed");
@@ -452,6 +467,11 @@ export default function AdminHackathons() {
         }
     };
 
+    // This route is also the parent of /admin/hackathons/create and /:id.
+    // Render child routes explicitly; otherwise TanStack Router resolves the URL
+    // but this catalog page hides the matched child component.
+    if (routePath !== "/admin/hackathons") return <Outlet />;
+
     return (
         <div className="flex flex-col gap-6 w-full max-w-7xl mx-auto p-4 md:p-8 pb-24">
             {/* Header Banner */}
@@ -595,13 +615,15 @@ export default function AdminHackathons() {
                     <tbody>
                         {filteredHackathons.map((h) => {
                             const normalizedStatus = (h.status || "draft").toLowerCase();
+                            const registrationState = h.registrationWindowState || getRegistrationWindowState(h);
+                            const lifecycleState = h.lifecycleState || normalizedStatus;
                             const hasValidDates =
                                 h.startDate &&
                                 h.endDate &&
                                 !isNaN(new Date(h.startDate).getTime()) &&
                                 !isNaN(new Date(h.endDate).getTime());
 
-                            const statementCount = Array.isArray(h.problemStatements) ? h.problemStatements.length : 0;
+                            const statementCount = problemCounts?.[h.id] ?? (problemCounts ? 0 : null);
 
                             return (
                                 <tr
@@ -661,12 +683,12 @@ export default function AdminHackathons() {
 
                                     {/* 3. Registration Status Column */}
                                     <td className="p-4 border-r-2 border-stark-black">
-                                        {normalizedStatus === "registration_open" ? (
+                                        {registrationState === "open" ? (
                                             <span className="px-2 py-1 text-xs font-bold uppercase bg-emerald-100 text-emerald-800 border-2 border-emerald-600 flex items-center gap-1 w-fit">
                                                 <span className="w-2 h-2 rounded-full bg-emerald-600 animate-ping"></span>
                                                 OPEN
                                             </span>
-                                        ) : normalizedStatus === "draft" || normalizedStatus === "upcoming" ? (
+                                        ) : registrationState === "not_started" ? (
                                             <span className="px-2 py-1 text-xs font-bold uppercase bg-amber-100 text-amber-800 border-2 border-amber-600 w-fit block">
                                                 UPCOMING
                                             </span>
@@ -692,7 +714,7 @@ export default function AdminHackathons() {
                                                     {h.problemStatementsRevealed ? "REVEALED" : "CLASSIFIED"}
                                                 </span>
                                                 <span className="text-xs font-bold text-stark-black font-mono">
-                                                    {statementCount} {statementCount === 1 ? "track" : "tracks"}
+                                                    {statementCount === null ? "— tracks" : `${statementCount} ${statementCount === 1 ? "track" : "tracks"}`}
                                                 </span>
                                             </div>
                                             <button
@@ -737,19 +759,19 @@ export default function AdminHackathons() {
                                     <td className="p-4 border-r-2 border-stark-black">
                                         <span
                                             className={`inline-flex items-center gap-1.5 px-2.5 py-1 font-label-bold text-xs uppercase brutal-border ${
-                                                normalizedStatus === "registration_open"
+                                                lifecycleState === "registration_open"
                                                     ? "bg-[#00E5FF] text-stark-black"
-                                                    : normalizedStatus === "active" || normalizedStatus === "submission_open"
+                                                    : lifecycleState === "in_progress" || lifecycleState === "active" || lifecycleState === "submission_open"
                                                     ? "bg-[#FFD700] text-stark-black font-black"
-                                                    : normalizedStatus === "completed"
+                                                    : lifecycleState === "completed"
                                                     ? "bg-stark-black text-pure-white"
-                                                    : normalizedStatus === "registration_closed"
+                                                    : lifecycleState === "registration_closed"
                                                     ? "bg-amber-300 text-stark-black"
                                                     : "bg-zinc-200 text-zinc-800"
                                             }`}
                                         >
                                             <span className="w-1.5 h-1.5 rounded-full bg-current block"></span>
-                                            {normalizedStatus.replace("_", " ")}
+                                            {lifecycleState.replaceAll("_", " ")}
                                         </span>
                                     </td>
 
@@ -770,11 +792,11 @@ export default function AdminHackathons() {
                                                 EDIT
                                             </button>
                                             <Link
-                                                to={`/workspace`}
+                                                to={`/hackathons`}
                                                 className="bg-surface-bright text-stark-black px-2 py-1 font-label-caps text-xs brutal-border hover:bg-zinc-300 transition-all font-bold cursor-pointer"
-                                                title="Preview participant view"
+                                                title="Open the public hackathon directory"
                                             >
-                                                PREVIEW
+                                                VIEW EVENTS
                                             </Link>
                                             <button
                                                 onClick={() => setDeleteConfirmHackathon(h)}

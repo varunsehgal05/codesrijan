@@ -27,6 +27,7 @@ function Page7() {
   
   const [isEditing, setIsEditing] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [urlValidationError, setUrlValidationError] = useState("");
 
   // Profile Form States with robust pre-population fallbacks
   const getInitialName = () => {
@@ -47,7 +48,7 @@ function Page7() {
     if (anyUser.username) return anyUser.username;
     const n = getInitialName();
     if (n) return n.toLowerCase().replace(/\s+/g, '_').replace(/[^a-z0-9_-]/g, '');
-    if (currentUser.email) return currentUser.email.split('@')[0].toLowerCase().replace(/[^a-z0-9_-]/g, '');
+    if (currentUser.email) return (currentUser.email.split('@')[0] || '').toLowerCase().replace(/[^a-z0-9_-]/g, '');
     return "";
   };
 
@@ -97,6 +98,20 @@ function Page7() {
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    const invalidUrl = ([['GitHub', github], ['LinkedIn', linkedin], ['Portfolio', portfolio]] as const).find(([, value]) => {
+      if (!value.trim()) return false;
+      try {
+        const parsed = new URL(value.trim());
+        return !['http:', 'https:'].includes(parsed.protocol) || !parsed.hostname;
+      } catch {
+        return true;
+      }
+    });
+    if (invalidUrl) {
+      setUrlValidationError(`${invalidUrl[0]} URL must start with https:// or http://.`);
+      return;
+    }
+    setUrlValidationError("");
     setSaving(true);
 
     const cleanHandle = handle.toLowerCase().replace(/\s+/g, '_').replace(/[^a-z0-9_-]/g, '');
@@ -172,12 +187,14 @@ function Page7() {
           
           {!isEditing ? (
             <div className="flex items-center gap-3">
-              <Link 
-                to="/workspace" 
-                className="border-2 border-ink-black px-4 py-2 font-bold bg-white text-ink-black hover:bg-electric-blue hover:text-white transition-colors shadow-[3px_3px_0_#000] flex items-center gap-1.5 text-xs uppercase cursor-pointer"
-              >
-                <span className="material-symbols-outlined text-sm">terminal</span> WORKSPACE
-              </Link>
+              {currentUser.role === "student" && (
+                <Link
+                  to="/workspace"
+                  className="border-2 border-ink-black px-4 py-2 font-bold bg-white text-ink-black hover:bg-electric-blue hover:text-white transition-colors shadow-[3px_3px_0_#000] flex items-center gap-1.5 text-xs uppercase cursor-pointer"
+                >
+                  <span className="material-symbols-outlined text-sm">terminal</span> WORKSPACE
+                </Link>
+              )}
               <button 
                 onClick={() => setIsEditing(true)} 
                 className="border-2 border-ink-black px-5 py-2 font-bold bg-electric-blue text-white hover:bg-black transition-colors shadow-[3px_3px_0_#000] text-xs uppercase cursor-pointer flex items-center gap-1.5"
@@ -380,13 +397,14 @@ function Page7() {
                 <span className="font-label-bold text-xs uppercase text-stark-black block mb-3">
                   🔗 Developer Portfolio & Social Links
                 </span>
+                {urlValidationError && <p role="alert" className="border-2 border-red-700 bg-red-50 p-3 text-sm font-bold text-red-800">{urlValidationError}</p>}
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                   <div className="flex flex-col gap-1">
                     <label className="font-mono text-[11px] text-zinc-600 uppercase font-bold">GitHub URL</label>
                     <input
                       type="url"
                       value={github}
-                      onChange={e => setGithub(e.target.value)}
+                      onChange={e => { setGithub(e.target.value); setUrlValidationError(""); }}
                       placeholder="https://github.com/username"
                       className="p-2.5 bg-surface border-2 border-stark-black font-mono text-xs focus:outline-none focus:border-electric-blue"
                     />
@@ -396,7 +414,7 @@ function Page7() {
                     <input
                       type="url"
                       value={linkedin}
-                      onChange={e => setLinkedin(e.target.value)}
+                      onChange={e => { setLinkedin(e.target.value); setUrlValidationError(""); }}
                       placeholder="https://linkedin.com/in/username"
                       className="p-2.5 bg-surface border-2 border-stark-black font-mono text-xs focus:outline-none focus:border-electric-blue"
                     />
@@ -406,7 +424,7 @@ function Page7() {
                     <input
                       type="url"
                       value={portfolio}
-                      onChange={e => setPortfolio(e.target.value)}
+                      onChange={e => { setPortfolio(e.target.value); setUrlValidationError(""); }}
                       placeholder="https://mywebsite.dev"
                       className="p-2.5 bg-surface border-2 border-stark-black font-mono text-xs focus:outline-none focus:border-electric-blue"
                     />
@@ -528,12 +546,14 @@ function Page7() {
                         </span>
                       )}
                     </div>
-                    <Link
-                      to="/workspace"
-                      className="px-3 py-1 bg-electric-blue text-white font-bold text-xs uppercase border border-stark-black hover:bg-black transition-colors shadow-[2px_2px_0_#000]"
-                    >
-                      ENTER WORKSPACE →
-                    </Link>
+                    {currentUser.role === "student" && (
+                      <Link
+                        to="/workspace"
+                        className="px-3 py-1 bg-electric-blue text-white font-bold text-xs uppercase border border-stark-black hover:bg-black transition-colors shadow-[2px_2px_0_#000]"
+                      >
+                        ENTER WORKSPACE →
+                      </Link>
+                    )}
                   </div>
                 ) : (
                   <div className="p-3 bg-zinc-50 border-2 border-dashed border-zinc-400 flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -657,11 +677,10 @@ function Page7() {
                     </div>
                     {event && (
                       <Link
-                        to="/hackathons/$id"
-                        params={{ id: event.id }}
+                        to="/hackathons"
                         className="px-3 py-1.5 bg-pure-white hover:bg-zinc-200 border-2 border-stark-black font-mono text-xs font-bold uppercase transition-colors"
                       >
-                        Event Details →
+                        View Events →
                       </Link>
                     )}
                   </li>

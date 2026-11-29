@@ -4,6 +4,10 @@ const URL = 'http://127.0.0.1:8080';
 const API_URL = 'http://localhost:5001/api';
 
 test.describe('Live Production E2E Suite', () => {
+  test.skip(
+      process.env.ALLOW_MUTATING_QA !== 'true',
+      'This suite writes to localhost:5001 and has no cleanup routine. Enable only with a disposable backend and verified cleanup.'
+  );
   test.describe.configure({ mode: 'serial' });
 
   let teamName = `LiveTeam-${Date.now()}`;

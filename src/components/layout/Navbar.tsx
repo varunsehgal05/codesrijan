@@ -1,13 +1,27 @@
 import { roleHome } from '../../lib/role-home';
-import { Link } from "@tanstack/react-router";
+import { Link, useRouterState } from "@tanstack/react-router";
 import { useAppStore } from "../../lib/store";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Menu, X } from "lucide-react";
 import { NotificationBell } from "../NotificationBell";
 
 export function Navbar() {
     const { currentUser, isLoaded, logout } = useAppStore();
     const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
+    const pathname = useRouterState({ select: (state) => state.location.pathname });
+
+    useEffect(() => {
+        setIsMobileMenuOpen(false);
+    }, [pathname]);
+
+    useEffect(() => {
+        if (!isMobileMenuOpen) return;
+        const closeOnEscape = (event: KeyboardEvent) => {
+            if (event.key === "Escape") setIsMobileMenuOpen(false);
+        };
+        window.addEventListener("keydown", closeOnEscape);
+        return () => window.removeEventListener("keydown", closeOnEscape);
+    }, [isMobileMenuOpen]);
 
     const toggleMobileMenu = () => setIsMobileMenuOpen(!isMobileMenuOpen);
 
@@ -92,7 +106,7 @@ export function Navbar() {
                 </Link>
 
                 {/* Desktop Nav Links */}
-                <div className="hidden lg:flex gap-2.5 xl:gap-4 2xl:gap-5 items-center font-button-text text-sm mx-2 flex-nowrap shrink whitespace-nowrap">
+                <div className="hidden xl:flex gap-2.5 xl:gap-4 2xl:gap-5 items-center font-button-text text-sm mx-2 flex-nowrap shrink whitespace-nowrap">
                     {!isLoaded ? (
                         <div className="flex gap-4 animate-pulse">
                             <div className="w-20 h-6 bg-gray-200 dark:bg-gray-700 rounded"></div>
@@ -103,7 +117,7 @@ export function Navbar() {
                 </div>
 
                 {/* Desktop Buttons */}
-                <div className="hidden lg:flex shrink-0 gap-2 xl:gap-3 pr-1 items-center">
+                <div className="hidden xl:flex shrink-0 gap-2 xl:gap-3 pr-1 items-center">
                     {!isLoaded ? (
                         <div className="flex gap-4 animate-pulse">
                             <div className="w-24 h-12 bg-gray-200 dark:bg-gray-700"></div>
@@ -167,7 +181,7 @@ export function Navbar() {
 
                 {/* Mobile Hamburger Button */}
                 <div className="xl:hidden flex items-center ml-auto">
-                    <button onClick={toggleMobileMenu} className="p-2 text-ink-black dark:text-surface-bright focus:outline-none" aria-label="Toggle Navigation Menu">
+                    <button onClick={toggleMobileMenu} className="p-2 text-ink-black dark:text-surface-bright focus:outline-none focus-visible:ring-2 focus-visible:ring-electric-blue" aria-label="Toggle Navigation Menu" aria-expanded={isMobileMenuOpen} aria-controls="mobile-navigation-menu">
                         {isMobileMenuOpen ? <X size={28} /> : <Menu size={28} />}
                     </button>
                 </div>
@@ -175,7 +189,7 @@ export function Navbar() {
 
             {/* Mobile Menu Overlay */}
             {isMobileMenuOpen && (
-                <div className="xl:hidden absolute top-full left-0 w-full bg-surface dark:bg-ink-black border-b-2 border-ink-black shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] flex flex-col px-6 py-6 gap-2">
+                <div id="mobile-navigation-menu" className="xl:hidden absolute top-full left-0 w-full bg-surface dark:bg-ink-black border-b-2 border-ink-black shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] flex flex-col px-6 py-6 gap-2" aria-label="Mobile navigation">
                     {renderNavLinks(true)}
                     <div className="flex flex-col gap-4 mt-4 pt-4 border-t-2 border-ink-black">
                         {currentUser ? (
