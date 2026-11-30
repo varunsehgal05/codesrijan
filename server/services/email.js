@@ -1,5 +1,7 @@
 import nodemailer from 'nodemailer';
 import crypto from 'crypto';
+import dns from 'node:dns/promises';
+import net from 'node:net';
 
 // Helper to sanitize recipient for diagnostic logs
 const maskEmail = (email) => {
@@ -10,13 +12,13 @@ const maskEmail = (email) => {
 
 const escapeHtml = (str) => String(str || '').replace(/[&<>'"]/g, (tag) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[tag] || tag));
 
-// Singleton Transporter Cache
-let transporterInstance = null;
+// Singleton / Test Hooks
 let customTransporter = null;
 let customAppsScriptDispatcher = null;
+let customDnsResolver = null;
 
 /**
- * Allows automated test suites to inject a mocked transporter or Apps Script dispatcher
+ * Allows automated test suites to inject a mocked transporter, Apps Script dispatcher, or DNS resolver
  */
 export const setTestTransporter = (mock) => {
     customTransporter = mock;
@@ -25,6 +27,44 @@ export const setTestTransporter = (mock) => {
 export const setTestAppsScriptDispatcher = (mockFn) => {
     customAppsScriptDispatcher = mockFn;
 };
+
+export const setTestDnsResolver = (mockFn) => {
+    customDnsResolver = mockFn;
+};
+
+/**
+ * Dynamically resolves an SMTP hostname to an IPv4 A record so platforms without
+ * outbound IPv6 routing (such as Render) never fail with ENETUNREACH on AAAA records.
+ */
+export const resolveSmtpIpv4Host = async (smtpHost, resolver = customDnsResolver || dns.resolve4) => {
+    const cleanHost = String(smtpHost || 'smtp.gmail.com').trim();
+    if (net.isIPv4(cleanHost)) {
+        return cleanHost;
+    }
+    const records = await resolver(cleanHost);
+    const validIpv4 = Array.isArray(records) ? records.find((ip) => net.isIPv4(String(ip).trim())) : null;
+    if (!validIpv4) {
+        throw new Error(`No IPv4 A record found for SMTP host: ${cleanHost}`);
+    }
+    return String(validIpv4).trim();
+};
+
+export const createSmtpTransportOptions = (smtpHost, ipv4Host, port, user, pass) => ({
+    host: ipv4Host,
+    port,
+    secure: port === 465,
+    auth: {
+        user: user.trim(),
+        pass: pass.trim().replace(/\s+/g, '')
+    },
+    tls: {
+        servername: smtpHost,
+        minVersion: 'TLSv1.2'
+    },
+    connectionTimeout: 10000,
+    greetingTimeout: 10000,
+    socketTimeout: 15000
+});
 
 // Only server configuration chooses the destination and review link.
 export const sendPaymentReviewNotification = async (registration, eventName, registrationName) => {
@@ -49,9 +89,9 @@ export const sendPaymentReviewNotification = async (registration, eventName, reg
 };
 
 /**
- * Builds or returns the cached Nodemailer Gmail SMTP transporter
+ * Builds an IPv4-resolved Nodemailer SMTP transporter preserving TLS servername verification
  */
-const getTransporter = () => {
+const getTransporter = async () => {
     if (customTransporter) return customTransporter;
 
     const user = process.env.GMAIL_USER || process.env.EMAIL_USER;
@@ -61,25 +101,11 @@ const getTransporter = () => {
         return null;
     }
 
-    if (!transporterInstance) {
-        const port = parseInt(process.env.SMTP_PORT || '465', 10);
-        const secure = port === 465;
+    const port = parseInt(process.env.SMTP_PORT || '465', 10);
+    const smtpHost = (process.env.SMTP_HOST || 'smtp.gmail.com').trim();
+    const ipv4Host = await resolveSmtpIpv4Host(smtpHost);
 
-        transporterInstance = nodemailer.createTransport({
-            host: process.env.SMTP_HOST || 'smtp.gmail.com',
-            port,
-            secure,
-            auth: {
-                user: user.trim(),
-                pass: pass.trim().replace(/\s+/g, '') // remove spaces from Google App Passwords
-            },
-            connectionTimeout: 10000, // 10 seconds
-            greetingTimeout: 10000,
-            socketTimeout: 15000 // 15 seconds
-        });
-    }
-
-    return transporterInstance;
+    return nodemailer.createTransport(createSmtpTransportOptions(smtpHost, ipv4Host, port, user, pass));
 };
 
 const getSenderIdentity = () => {
@@ -135,20 +161,29 @@ export const dispatchViaAppsScript = async (template, to, data = {}) => {
             signal: AbortSignal.timeout(20000)
         });
 
-        const resData = await response.json();
+        let resData = null;
+        try {
+            resData = await response.json();
+        } catch {
+            resData = null;
+        }
 
-        if (resData && resData.success) {
+        if (response.ok && resData && resData.success) {
             console.log('[APPS SCRIPT RELAY] Email dispatched to %s via MailApp (Quota remaining: %s)', maskEmail(to), resData.remainingQuota ?? 'N/A');
             return {
                 success: true,
+                provider: 'apps_script',
                 messageId: `apps-script-${resData.timestamp || timestamp}`,
                 remainingQuota: resData.remainingQuota
             };
         } else {
-            const errStr = 'Relay rejected email request';
-            console.error('[APPS SCRIPT RELAY FAULT] Relay returned error for %s: %s', maskEmail(to), errStr);
+            const rawErr = resData && typeof resData.error === 'string' ? resData.error : `Relay HTTP ${response.status} rejected request`;
+            const errStr = rawErr.replace(/[\r\n]+/g, ' ').slice(0, 160);
+            console.error('[APPS SCRIPT RELAY FAULT] HTTP %s for %s: %s', response.status, maskEmail(to), errStr);
             return {
                 success: false,
+                provider: 'apps_script',
+                status: response.status,
                 error: errStr
             };
         }
@@ -214,7 +249,7 @@ export const sendVerificationEmail = async (to, code) => {
         </table>
     `;
 
-    const transporter = getTransporter();
+    const transporter = await getTransporter();
     if (!transporter) {
         console.warn('[EMAIL SERVICE WARNING] No email provider configured (APPS_SCRIPT_URL or Gmail credentials missing). Email held.');
         return {
@@ -291,7 +326,7 @@ export const sendPasswordResetEmail = async (to, resetLink) => {
         </table>
     `;
 
-    const transporter = getTransporter();
+    const transporter = await getTransporter();
     if (!transporter) {
         console.warn('[EMAIL SERVICE WARNING] Email unconfigured for password reset.');
         return { success: false, error: 'Email service unconfigured.' };
@@ -352,7 +387,7 @@ export const sendWelcomeEmail = async (to, name, role = 'student') => {
         </table>
     `;
 
-    const transporter = getTransporter();
+    const transporter = await getTransporter();
     if (!transporter) return { success: false, error: 'Email service unconfigured' };
 
     try {
@@ -459,7 +494,7 @@ export const sendPaymentRejectionEmail = async (to, { name, eventName, teamName,
         </table>
     `;
 
-    const transporter = getTransporter();
+    const transporter = await getTransporter();
     if (!transporter) {
         console.warn('[EMAIL SERVICE WARNING] Email unconfigured for payment rejection notice.');
         return { success: false, error: 'Email service unconfigured' };
@@ -533,7 +568,7 @@ export const sendPaymentApprovalEmail = async (to, { name, eventName, teamName, 
         </table>
     `;
 
-    const transporter = getTransporter();
+    const transporter = await getTransporter();
     if (!transporter) return { success: false, error: 'Email service unconfigured' };
 
     try {
@@ -578,7 +613,7 @@ export const sendTeammateJoinedEmail = async (to, teammateName, teamName, leader
         </table>
     `;
 
-    const transporter = getTransporter();
+    const transporter = await getTransporter();
     if (!transporter) return { success: false, error: 'Email service unconfigured' };
     try {
         const info = await transporter.sendMail({
@@ -622,7 +657,7 @@ export const sendTeamLeaderNewMemberEmail = async (to, leaderName, teamName, mem
         </table>
     `;
 
-    const transporter = getTransporter();
+    const transporter = await getTransporter();
     if (!transporter) return { success: false, error: 'Email service unconfigured' };
     try {
         const info = await transporter.sendMail({
@@ -715,7 +750,7 @@ export const sendRoleAssignmentEmail = async (to, name, role, assignedBy = 'Code
         </table>
     `;
 
-    const transporter = getTransporter();
+    const transporter = await getTransporter();
     if (!transporter) return { success: false, error: 'Email service unconfigured' };
     try {
         const info = await transporter.sendMail({
@@ -805,8 +840,14 @@ export const sendHostEventNotificationEmail = async (hackathon, submittedBy = {}
         </table>
     `;
 
-    const transporter = getTransporter();
-    if (!transporter) return { success: false, error: 'Email service unconfigured' };
+    let transporter = null;
+    try {
+        transporter = await getTransporter();
+    } catch (dnsErr) {
+        console.error('[HOST EVENT EMAIL ERROR]', dnsErr.message);
+        return { success: false, provider: 'smtp', error: dnsErr.message };
+    }
+    if (!transporter) return { success: false, provider: 'none', error: 'Email service unconfigured' };
     try {
         const info = await transporter.sendMail({
             from: getSenderIdentity(),
@@ -815,9 +856,10 @@ export const sendHostEventNotificationEmail = async (hackathon, submittedBy = {}
             subject: `CodeSrijan [HOST EVENT REQUEST]: ${eventPayload.name}`,
             html: htmlContent
         });
-        return { success: true, messageId: info.messageId };
+        console.log('[HOST EVENT EMAIL] Dispatched via SMTP to %s (messageId: %s)', maskEmail(to), info.messageId);
+        return { success: true, provider: 'smtp', messageId: info.messageId };
     } catch (e) {
         console.error('[HOST EVENT EMAIL ERROR]', e.message);
-        return { success: false, error: e.message };
+        return { success: false, provider: 'smtp', error: e.message };
     }
 };

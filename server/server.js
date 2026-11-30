@@ -1392,6 +1392,10 @@ app.post('/api/hackathons/host-request', async (req, res) => {
         sendHostEventNotificationEmail(hackathon, viewer || {
             name: hackathonData.coordinatorName,
             email: coordinatorEmail
+        }).then((result) => {
+            if (!result?.success) {
+                console.error("Host request email delivery failed:", result?.error || 'Unknown email failure');
+            }
         }).catch((err) => {
             console.error("Host request email dispatch failed:", err?.message || err);
         });

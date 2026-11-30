@@ -62,6 +62,7 @@ server/*.tmp
 !server/export_backup_free.mjs
 !tests/smoke.mjs
 !tests/security-regression.mjs
+!tests/email-delivery.mjs
 *.png
 !public/*.png
 !public/**/*.png

@@ -297,6 +297,45 @@ function renderTemplate(template, data) {
     };
   }
 
+  if (template === 'host_event_proposal') {
+    var eventName = escapeHtml(data.name || 'Untitled Event');
+    var institutionName = escapeHtml(data.institutionName || 'Not specified');
+    var coordinatorName = escapeHtml(data.coordinatorName || 'Not specified');
+    var coordinatorEmail = escapeHtml(data.coordinatorEmail || 'Not specified');
+    var coordinatorPhone = escapeHtml(data.coordinatorPhone || 'Not specified');
+    var mode = escapeHtml(data.mode || 'ONLINE');
+    var venue = escapeHtml(data.venue || 'Online Arena');
+    var entryType = escapeHtml(data.entryType || 'FREE');
+    var hackathonId = escapeHtml(data.hackathonId || '');
+    var rawReviewUrl = (data.reviewUrl || '').trim();
+    var reviewHref = (rawReviewUrl.indexOf('https://') === 0 || rawReviewUrl.indexOf('http://') === 0) ? escapeHtml(rawReviewUrl) : 'https://codesrijan-nine.vercel.app/admin/hackathons';
+
+    return {
+      subject: 'CodeSrijan [HOST EVENT REQUEST]: ' + String(data.name || 'Untitled Event'),
+      html: '<table cellpadding="0" cellspacing="0" border="0" width="100%" style="background-color: #0B0F14; padding: 32px 16px; font-family: Helvetica, Arial, sans-serif;">' +
+        '<tr><td align="center">' +
+        '<table cellpadding="0" cellspacing="0" border="0" width="100%" style="max-width: 620px; background-color: #121A26; border: 2px solid #223249; border-radius: 8px; overflow: hidden;">' +
+        '<tr><td style="background-color: #050505; border-bottom: 3px solid #00F0FF; padding: 20px 28px;">' +
+        '<div style="font-family: monospace; font-size: 11px; color: #00F0FF; text-transform: uppercase;">CodeSrijan &bull; Host Event Request</div>' +
+        '<h2 style="margin: 6px 0 0 0; color: #FFFFFF; font-size: 20px;">New Hackathon Proposal: ' + eventName + '</h2>' +
+        '</td></tr>' +
+        '<tr><td style="padding: 24px 28px; color: #E6EDF3; font-size: 14px; line-height: 1.6;">' +
+        '<p style="margin: 0 0 16px 0;">A new hackathon hosting request was submitted on CodeSrijan.</p>' +
+        '<table cellpadding="6" cellspacing="0" border="0" width="100%" style="background-color: #0D1117; border: 1px solid #30363D; font-family: monospace; font-size: 13px; color: #E6EDF3;">' +
+        '<tr><td style="color: #8B949E; width: 170px;">Hackathon ID:</td><td>' + hackathonId + '</td></tr>' +
+        '<tr><td style="color: #8B949E;">Institution:</td><td>' + institutionName + '</td></tr>' +
+        '<tr><td style="color: #8B949E;">Coordinator:</td><td>' + coordinatorName + '</td></tr>' +
+        '<tr><td style="color: #8B949E;">Coordinator Email:</td><td>' + coordinatorEmail + '</td></tr>' +
+        '<tr><td style="color: #8B949E;">Coordinator Phone:</td><td>' + coordinatorPhone + '</td></tr>' +
+        '<tr><td style="color: #8B949E;">Mode / Venue:</td><td>' + mode + ' &bull; ' + venue + '</td></tr>' +
+        '<tr><td style="color: #8B949E;">Entry Type:</td><td>' + entryType + '</td></tr>' +
+        '</table>' +
+        '<div style="margin-top: 24px; text-align: center;">' +
+        '<a href="' + reviewHref + '" style="display: inline-block; background-color: #00F0FF; color: #000000; text-decoration: none; font-weight: 800; padding: 12px 24px; border: 2px solid #000000; text-transform: uppercase; font-size: 13px;">Review in Admin Panel &rarr;</a>' +
+        '</div></td></tr></table></td></tr></table>'
+    };
+  }
+
   return null;
 }
 

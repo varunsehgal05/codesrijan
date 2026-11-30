@@ -11,7 +11,8 @@
     "lint": "eslint .",
     "format": "prettier --write .",
     "test:smoke": "node tests/smoke.mjs",
-    "test:security": "node tests/security-regression.mjs"
+    "test:security": "node tests/security-regression.mjs",
+    "test:email": "node tests/email-delivery.mjs"
   },
   "overrides": {
     "rolldown": "1.2.1",
