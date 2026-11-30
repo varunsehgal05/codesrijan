@@ -69,14 +69,14 @@ function Page11() {
             <h2 className="font-headline-lg text-headline-lg text-ink-black uppercase bg-electric-blue text-white px-4 border-2 border-ink-black neo-shadow inline-block transform -rotate-1">The Crew</h2>
             <div className="flex-grow h-0.5 bg-ink-black"></div>
           </div>
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-6">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-6">
             {/*Member 1*/}
             <div className="bg-white border-2 border-ink-black neo-shadow flex flex-col items-center p-4 gap-4 neo-shadow-hover transition-all duration-200 cursor-pointer">
               <div className="w-full aspect-square border-2 border-ink-black bg-[#ffeb3b] flex items-center justify-center overflow-hidden">
                 <img className="w-full h-full object-cover mix-blend-luminosity hover:mix-blend-normal transition-all" data-alt="A stylized 3D avatar of a young male developer with glasses and a hoodie, vibrant solid colors, flat shading, neo-brutalist style against a yellow background, high contrast, energetic mood." src="https://lh3.googleusercontent.com/aida-public/AB6AXuBjQTUzJUAZ5I901ZGruPp6xedoRKZ08iHNeGLD8_T-HHi_ddaOwAIQxDOm4XjIiGaQDzN8ophUJI1vLAkBPoIaNxxHawGLWogSrIcTm3TtfLGtTAHOnmmD4ueYx2oK9D_Z7DWiRqzbsVxunE-frnaO69c3IoQkYtAe3jFU_I2UZNJQj6-3GZQlpeHubQ1z7Wf3IWYOZ4QZ9YgXKQbY_HnOl-kYqHWY_-_eLiyl0Y3uguOYkJ5d8PeU" />
               </div>
               <div className="text-center w-full">
-                <div className="font-headline-md text-headline-md text-ink-black text-xl border-b-2 border-ink-black pb-1 mb-1">Alex Chen</div>
+                <div className="font-headline-md text-headline-md text-ink-black text-xl border-b-2 border-ink-black pb-1 mb-1">Varun Sehgal</div>
                 <div className="font-label-caps text-label-caps text-electric-blue">Lead Organizer</div>
               </div>
             </div>
@@ -86,7 +86,7 @@ function Page11() {
                 <img className="w-full h-full object-cover mix-blend-luminosity hover:mix-blend-normal transition-all" data-alt="A stylized 3D avatar of a young female designer with colorful hair and futuristic headphones, vibrant solid colors, flat shading, neo-brutalist style against a magenta background, high contrast, creative mood." src="https://lh3.googleusercontent.com/aida-public/AB6AXuCibB1LO3nFjPzOr-GNSdUAng045HKMw4F8_q2rcJPy5Syvbt4XZmyzB9l5pWX0WLK_AekUIyBYXMkWA0gn5STrhM4EL13y-QTD9gnCd3DZq485u9aqFnAWKAAY5QPWyphuyk8mChB_tJL1mKO5fwGL8qSU0nI6mbb3A6iz_lU3lDTagviaV6Nb0CHOsIiIOcNboEfUTjeMj_4Ge_lVXek1gLETqIKHlshhqv_6PSU3S0gW3P5GfOeW" />
               </div>
               <div className="text-center w-full">
-                <div className="font-headline-md text-headline-md text-ink-black text-xl border-b-2 border-ink-black pb-1 mb-1">Sam Rivera</div>
+                <div className="font-headline-md text-headline-md text-ink-black text-xl border-b-2 border-ink-black pb-1 mb-1">Kanchi Gupta</div>
                 <div className="font-label-caps text-label-caps text-electric-blue">Tech Lead</div>
               </div>
             </div>
@@ -96,18 +96,8 @@ function Page11() {
                 <img className="w-full h-full object-cover mix-blend-luminosity hover:mix-blend-normal transition-all" data-alt="A stylized 3D avatar of a young non-binary person with a confident smirk, wearing tech-wear, vibrant solid colors, flat shading, neo-brutalist style against a mint green background, high contrast, sharp mood." src="https://lh3.googleusercontent.com/aida-public/AB6AXuBPy0opCK3wA0SyFFe5YESTaZKDG2Uq77Wa33hahPRz1fqNXOErLt82gjjT419kCbts8l0PGd3gEmGrMk7rTpYJZ7QHNYxeOtyd3Uzmqf29qjxIgu4p2v3h1_N_w-HubdCi-fB0-GgjXyqDDklfhG0KdlZ22hp1RL3kSv0dcjBH3MEPpvYiPyQ1ZLB4GJVwIJsHIHaBRPUZn5jAw8N9u8XArvWca9tnasKISFq2AfF_IwJjlhEIq_qz" />
               </div>
               <div className="text-center w-full">
-                <div className="font-headline-md text-headline-md text-ink-black text-xl border-b-2 border-ink-black pb-1 mb-1">Jordan Lee</div>
-                <div className="font-label-caps text-label-caps text-electric-blue">Design Head</div>
-              </div>
-            </div>
-            {/*Member 4*/}
-            <div className="bg-white border-2 border-ink-black neo-shadow flex flex-col items-center p-4 gap-4 neo-shadow-hover transition-all duration-200 cursor-pointer">
-              <div className="w-full aspect-square border-2 border-ink-black bg-[#ff5722] flex items-center justify-center overflow-hidden">
-                <img className="w-full h-full object-cover mix-blend-luminosity hover:mix-blend-normal transition-all" data-alt="A stylized 3D avatar of a young male with a beanie and a serious expression, vibrant solid colors, flat shading, neo-brutalist style against a bright orange background, high contrast, focused mood." src="https://lh3.googleusercontent.com/aida-public/AB6AXuBfA5_7Kar9qQ7FYMya3khe1z3xeBYiA0Drm-hn7vTACvbolP3TE-45AI_qwsz9KC4i_BltqAmoWiBWp1Z_hz1klMVBl_knskikzTZYCf1eBBq9n4sR2l5v__cZlyN-h2L6dsctxWuy8hU9P8FLh2ftma-3ESAzQYlcIFDStdg7IX7pQwkHWzWdPlqr0Ti6o7p9ObMBxboJtZgltwP6Sy8JFRa4M0S8vx0S0Lm03Za4ykexexMnr3-R" />
-              </div>
-              <div className="text-center w-full">
-                <div className="font-headline-md text-headline-md text-ink-black text-xl border-b-2 border-ink-black pb-1 mb-1">Casey Smith</div>
-                <div className="font-label-caps text-label-caps text-electric-blue">Logistics</div>
+                <div className="font-headline-md text-headline-md text-ink-black text-xl border-b-2 border-ink-black pb-1 mb-1">Piyush Singh</div>
+                <div className="font-label-caps text-label-caps text-electric-blue">Design &amp; Operations</div>
               </div>
             </div>
           </div>
