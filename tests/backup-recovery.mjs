@@ -193,11 +193,13 @@ async function run() {
     assert.equal(rotRestore.status, 'RESTORED_STAGING');
     results.push({ name: '7. Key rotation (key1 -> key2) verified', status: 'PASS' });
 
-    // 8. Multi-size streaming BSON + AEAD performance stress tests (17 MiB, 50 MiB, 100 MiB)
+    // 8. Multi-size streaming BSON + AEAD performance stress tests (17 MiB, 50 MiB, 100 MiB) using deterministic incompressible bytes
+    const stressKey = crypto.createHash('sha256').update('codesrijan-deterministic-stress-seed').digest();
+    const stressCipher = crypto.createCipheriv('aes-256-ctr', stressKey, Buffer.alloc(16, 0));
+    const incompressible1MiB = stressCipher.update(Buffer.alloc(1024 * 1024));
     for (const targetMiB of [17, 50, 100]) {
       const perfPath = path.join(tempDir, `perf-${targetMiB}mb.enc`);
-      const payload1MiB = Buffer.alloc(1024 * 1024, 0x41);
-      const docBuf = Buffer.from(BSON.serialize({ _id: new mongoose.Types.ObjectId(), chunk: payload1MiB }));
+      const docBuf = Buffer.from(BSON.serialize({ _id: new mongoose.Types.ObjectId(), chunk: incompressible1MiB }));
 
       const t0 = Date.now();
       await streamEncryptRecordsToFile({
@@ -225,18 +227,127 @@ async function run() {
       const decryptMs = Date.now() - t1;
       assert.equal(decodedCount, targetMiB);
 
-      const rssMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
+      const rssMb = Math.round(process.resourceUsage().maxRSS / 1024);
       const archiveBytes = fs.statSync(perfPath).size;
+      const inputBytes = targetMiB * docBuf.length;
       perfMeasurements.push({
         aggregateMiB: targetMiB,
+        inputBytes,
         encryptedArchiveBytes: archiveBytes,
+        compressionRatio: Number((archiveBytes / inputBytes).toFixed(4)),
         exportMs,
         decryptMs,
         peakRssMiB: rssMb,
       });
       fs.unlinkSync(perfPath);
     }
-    results.push({ name: '8. Streaming >16 MiB (17, 50, 100 MiB) bounded-memory stress tests', status: 'PASS' });
+    results.push({ name: '8. Streaming >16 MiB (17, 50, 100 MiB) incompressible stress tests', status: 'PASS' });
+
+    // 9. Production-host isolation even when accidentally included in STAGING_CLUSTER_ALLOWLIST & unrelated DB safety
+    await assert.rejects(
+      () =>
+        restoreBackup({
+          stagingMongoUri: 'mongodb://127.0.0.1:27017/?appName=stg',
+          productionMongoUri: 'mongodb://127.0.0.1:27017/?appName=prod',
+          targetDbName: 'stg_iso_no_allowlist',
+          manifestPath: recBackup.manifestPath,
+          archivePath: recBackup.archivePath,
+          privateKeyRing: keyRing,
+        }),
+      /production cluster host/
+    );
+    await assert.rejects(
+      () =>
+        restoreBackup({
+          stagingMongoUri: uri,
+          productionMongoUri: `${uri}${uri.includes('?') ? '&' : '?'}role=prod`,
+          stagingClusterAllowlist: new URL(uri.replace(/^mongodb:\/\//, 'http://')).hostname,
+          targetDbName: 'stg_iso_allowlist_prod',
+          manifestPath: recBackup.manifestPath,
+          archivePath: recBackup.archivePath,
+          privateKeyRing: keyRing,
+        }),
+      /production cluster host/
+    );
+    const unrelatedConn = await mongoose.createConnection(uri, { dbName: 'unrelated_keep_db' }).asPromise();
+    await unrelatedConn.db.collection('keep').insertOne({ intact: true });
+    await assert.rejects(
+      () => restoreBackup({ stagingMongoUri: uri, targetDbName: 'stg_fail_iso', manifestPath: truncManifestPath, archivePath: truncPath, privateKeyRing: keyRing })
+    );
+    assert.equal(await unrelatedConn.db.collection('keep').countDocuments(), 1);
+    await unrelatedConn.close();
+    results.push({ name: '9. Production-host isolation (with/without allowlist) & unrelated DB intact', status: 'PASS' });
+
+    // 10. Canonical cryptographic flag (isFinal) & header bounds validation
+    const badFinalBytes = Buffer.from(origBytes);
+    const keyIdLen = badFinalBytes.readUInt16BE(45);
+    const backupIdLen = badFinalBytes.readUInt16BE(47 + keyIdLen);
+    const spkiLen = badFinalBytes.readUInt16BE(47 + keyIdLen + 2 + backupIdLen);
+    const headerLen = 47 + keyIdLen + 2 + backupIdLen + 2 + spkiLen;
+    badFinalBytes[headerLen + 4] = 0xff;
+    const badFinalPath = path.join(tempDir, 'bad-final.enc');
+    fs.writeFileSync(badFinalPath, badFinalBytes);
+    await assert.rejects(
+      () => streamDecryptRecordsFromFile({ archivePath: badFinalPath, privateKeyRing: keyRing, onRecord: async () => {} }),
+      /Invalid chunk finality flag/
+    );
+    await assert.rejects(
+      () =>
+        streamEncryptRecordsToFile({
+          outputPath: path.join(tempDir, 'bad-hdr.enc'),
+          publicKeyPem: key2.publicKey,
+          keyId: 'k'.repeat(300),
+          backupId: 'b1',
+          writeRecordsFn: async () => {},
+        }),
+      /Invalid envelope keyId length/
+    );
+    results.push({ name: '10. Canonical finality flag (0x00/0x01) & header bounds enforced', status: 'PASS' });
+
+    // 11. Collection metadata (validator, collation, unique & TTL indexes) preservation
+    const metaConn = await mongoose.createConnection(uri, { dbName: 'meta_src_17' }).asPromise();
+    await metaConn.db.createCollection('validated_items', {
+      validator: { $jsonSchema: { bsonType: 'object', required: ['sku'], properties: { sku: { bsonType: 'string' } } } },
+      collation: { locale: 'en', strength: 2 },
+    });
+    await metaConn.db.collection('validated_items').insertOne({ sku: 'SKU-1', createdAt: new Date() });
+    await metaConn.db.collection('validated_items').createIndex({ sku: 1 }, { unique: true, name: 'uniq_sku' });
+    await metaConn.db.collection('validated_items').createIndex({ createdAt: 1 }, { expireAfterSeconds: 1800, name: 'ttl_items' });
+    await metaConn.close();
+    const metaBackup = await runBackup({ mongoUri: uri, dbName: 'meta_src_17', mode: 'recovery', outputDir: tempDir, publicKeyPem: key2.publicKey, keyId: key2Id });
+    await restoreBackup({ stagingMongoUri: uri, targetDbName: 'meta_stg_17', manifestPath: metaBackup.manifestPath, archivePath: metaBackup.archivePath, privateKeyRing: keyRing });
+    const metaStgConn = await mongoose.createConnection(uri, { dbName: 'meta_stg_17' }).asPromise();
+    const stgColInfo = (await metaStgConn.db.listCollections({ name: 'validated_items' }).toArray())[0];
+    assert.ok(stgColInfo?.options?.validator?.$jsonSchema, 'Collection validator must be preserved');
+    assert.equal(stgColInfo?.options?.collation?.locale, 'en');
+    const stgIdxs = await metaStgConn.db.collection('validated_items').indexes();
+    assert.equal(stgIdxs.find((i) => i.name === 'uniq_sku')?.unique, true);
+    assert.equal(stgIdxs.find((i) => i.name === 'ttl_items')?.expireAfterSeconds, 1800);
+    await metaStgConn.close();
+    results.push({ name: '11. Collection validators, collation, unique & TTL indexes preserved', status: 'PASS' });
+
+    // 12. Diagnostic privacy: nested notes, comments, inline emails & phones redacted
+    const piiConn = await mongoose.createConnection(uri, { dbName: 'pii_src_17' }).asPromise();
+    const oidKeep = new mongoose.Types.ObjectId();
+    await piiConn.db.collection('tickets').insertOne({
+      _id: oidKeep,
+      status: 'open',
+      nested: {
+        notes: 'Contact lead@college.edu or +91-9876543210',
+        comments: [{ author: 'Bob', text: 'Call 9876543210' }],
+        unlistedField: 'Email bob@example.org or 9123456789',
+      },
+    });
+    await piiConn.close();
+    const piiDiag = await runBackup({ mongoUri: uri, dbName: 'pii_src_17', mode: 'diagnostic', outputDir: tempDir });
+    const ticketJson = fs.readFileSync(path.join(piiDiag.archivePath, 'tickets.json'), 'utf8');
+    assert.equal(ticketJson.includes('lead@college.edu'), false);
+    assert.equal(ticketJson.includes('bob@example.org'), false);
+    assert.equal(ticketJson.includes('9876543210'), false);
+    assert.equal(ticketJson.includes('9123456789'), false);
+    assert.equal(ticketJson.includes(oidKeep.toHexString()), true, 'ObjectId must remain intact');
+    assert.equal(piiDiag.manifest.warning, 'DIAGNOSTIC_ONLY — NOT VALID FOR ACCOUNT RECOVERY');
+    results.push({ name: '12. Diagnostic redaction of nested notes, comments, inline emails & phones', status: 'PASS' });
 
     console.table(results);
     console.table(perfMeasurements);

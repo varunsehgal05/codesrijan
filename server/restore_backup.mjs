@@ -122,17 +122,17 @@ export async function restoreBackup({
         throw new Error(`SAFETY GUARD: Refusing to restore into protected production database "${targetDbName}".`);
     }
 
-    if (stagingClusterAllowlist) {
-        const allowedHosts = stagingClusterAllowlist.split(',').map((h) => h.trim().toLowerCase()).filter(Boolean);
-        const stagingHost = extractMongoHost(stagingMongoUri);
-        if (!allowedHosts.includes(stagingHost)) {
-            throw new Error(`SAFETY GUARD: Staging host "${stagingHost}" is not in STAGING_CLUSTER_ALLOWLIST.`);
-        }
-    } else if (productionMongoUri) {
+    const stagingHost = extractMongoHost(stagingMongoUri);
+    if (productionMongoUri) {
         const prodHost = extractMongoHost(productionMongoUri);
-        const stagingHost = extractMongoHost(stagingMongoUri);
         if (prodHost && stagingHost && prodHost === stagingHost) {
             throw new Error(`SAFETY GUARD: Refusing to restore onto production cluster host "${stagingHost}".`);
+        }
+    }
+    if (stagingClusterAllowlist) {
+        const allowedHosts = stagingClusterAllowlist.split(',').map((h) => h.trim().toLowerCase()).filter(Boolean);
+        if (!allowedHosts.includes(stagingHost)) {
+            throw new Error(`SAFETY GUARD: Staging host "${stagingHost}" is not in STAGING_CLUSTER_ALLOWLIST.`);
         }
     }
 
@@ -181,6 +181,18 @@ export async function restoreBackup({
         let docBatch = [];
         let authenticatedManifest = null;
         const restoredCounts = {};
+        const expectedIndexes = [];
+
+        const areIndexesEquivalent = (actual, expected) => {
+            if (!actual || !expected) return false;
+            if (JSON.stringify(actual.key) !== JSON.stringify(expected.key)) return false;
+            if (Boolean(actual.unique) !== Boolean(expected.unique)) return false;
+            if ((actual.expireAfterSeconds ?? null) !== (expected.expireAfterSeconds ?? null)) return false;
+            if (Boolean(actual.sparse) !== Boolean(expected.sparse)) return false;
+            if ((actual.collation?.locale ?? null) !== (expected.collation?.locale ?? null)) return false;
+            if ((actual.collation?.strength ?? null) !== (expected.collation?.strength ?? null)) return false;
+            return true;
+        };
 
         const flushBatch = async () => {
             if (currentCollection && docBatch.length > 0) {
@@ -206,12 +218,34 @@ export async function restoreBackup({
                     await flushBatch();
                     currentCollection = decoded.name;
                     restoredCounts[currentCollection] = 0;
+                    if (decoded.options && typeof decoded.options === 'object' && Object.keys(decoded.options).length > 0) {
+                        try {
+                            await db.createCollection(decoded.name, decoded.options);
+                        } catch (colErr) {
+                            if (colErr?.code !== 48 && !/already exists/i.test(colErr?.message || '')) {
+                                throw colErr;
+                            }
+                        }
+                    }
                     return;
                 }
                 if (recType === REC_INDEX) {
                     if (decoded.collection && decoded.index) {
+                        expectedIndexes.push({ collection: decoded.collection, index: decoded.index });
                         const { key, v, ns, ...opts } = decoded.index;
-                        await db.collection(decoded.collection).createIndex(key, opts).catch(() => {});
+                        try {
+                            await db.collection(decoded.collection).createIndex(key, opts);
+                        } catch (idxErr) {
+                            const existing = await db.collection(decoded.collection).indexes();
+                            const match = existing.find(
+                                (i) => (opts.name && i.name === opts.name) || JSON.stringify(i.key) === JSON.stringify(key)
+                            );
+                            if (!match || !areIndexesEquivalent(match, decoded.index)) {
+                                throw new Error(
+                                    `Index restoration failed on ${decoded.collection}.${opts.name || JSON.stringify(key)}: ${idxErr.message}`
+                                );
+                            }
+                        }
                     }
                     return;
                 }
@@ -234,6 +268,21 @@ export async function restoreBackup({
         });
 
         await flushBatch();
+
+        // Verify all expected indexes exist and match definitions
+        const indexesByCol = new Map();
+        for (const { collection, index } of expectedIndexes) {
+            if (!indexesByCol.has(collection)) {
+                indexesByCol.set(collection, await db.collection(collection).indexes());
+            }
+            const actualIndexes = indexesByCol.get(collection);
+            const match = actualIndexes.find(
+                (i) => (index.name && i.name === index.name) || JSON.stringify(i.key) === JSON.stringify(index.key)
+            );
+            if (!match || !areIndexesEquivalent(match, index)) {
+                throw new Error(`Index verification failed: missing or mismatched index "${index.name}" on "${collection}".`);
+            }
+        }
 
         if (!authenticatedManifest) {
             throw new Error('Missing authenticated final manifest record inside encrypted archive.');

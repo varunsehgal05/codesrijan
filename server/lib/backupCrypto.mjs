@@ -5,6 +5,11 @@ import zlib from 'node:zlib';
 const ENVELOPE_MAGIC = Buffer.from('CSBKUP02', 'utf8'); // 8 bytes
 const ENVELOPE_VERSION = 2;
 const CHUNK_SIZE = 64 * 1024; // 64 KiB bounded streaming chunks
+const MAX_CHUNK_SEQ = 0xFFFFFFFF;
+const MAX_HEADER_BYTES = 4096;
+const MAX_KEY_ID_BYTES = 256;
+const MAX_BACKUP_ID_BYTES = 256;
+const MAX_SPKI_BYTES = 512;
 
 export function generateBackupKeyPair() {
     return crypto.generateKeyPairSync('x25519', {
@@ -27,17 +32,23 @@ export function sha256File(filePath) {
     });
 }
 
-function encodeLpString(str) {
+function encodeLpString(str, maxBytes = 256, label = 'field') {
     const buf = Buffer.from(String(str), 'utf8');
+    if (buf.length === 0 || buf.length > maxBytes) {
+        throw new Error(`Invalid envelope ${label} length (${buf.length} bytes, max ${maxBytes}).`);
+    }
     const len = Buffer.alloc(2);
     len.writeUInt16BE(buf.length, 0);
     return Buffer.concat([len, buf]);
 }
 
-function decodeLpString(buf, offset) {
+function decodeLpString(buf, offset, maxBytes = 256, label = 'field') {
     if (offset + 2 > buf.length) throw new Error('Truncated envelope string length.');
     const len = buf.readUInt16BE(offset);
     offset += 2;
+    if (len === 0 || len > maxBytes) {
+        throw new Error(`Invalid envelope ${label} length (${len} bytes, max ${maxBytes}).`);
+    }
     if (offset + len > buf.length) throw new Error('Truncated envelope string payload.');
     return { value: buf.subarray(offset, offset + len).toString('utf8'), nextOffset: offset + len };
 }
@@ -96,17 +107,23 @@ export async function streamEncryptRecordsToFile({
         Buffer.from([ENVELOPE_VERSION]),
         hkdfSalt,
         noncePrefix,
-        encodeLpString(resolvedKeyId),
-        encodeLpString(backupId),
+        encodeLpString(resolvedKeyId, MAX_KEY_ID_BYTES, 'keyId'),
+        encodeLpString(backupId, MAX_BACKUP_ID_BYTES, 'backupId'),
         spkiLenBuf,
         ephemeralSpki
     ]);
+    if (headerBytes.length > MAX_HEADER_BYTES) {
+        throw new Error(`Envelope header exceeds ${MAX_HEADER_BYTES} bytes.`);
+    }
 
     const fd = fs.openSync(outputPath, 'w', 0o600);
     let seq = 0;
     let totalPlaintextBytes = 0;
 
     const writeChunk = (plainChunk, isFinal) => {
+        if (seq > MAX_CHUNK_SEQ || !Number.isSafeInteger(seq) || seq < 0) {
+            throw new Error(`Chunk sequence overflow: ${seq} exceeds 32-bit maximum.`);
+        }
         const nonce = buildChunkNonce(noncePrefix, seq);
         const aad = buildChunkAad(headerBytes, seq, isFinal);
         const cipher = crypto.createCipheriv('aes-256-gcm', aesKey, nonce);
@@ -192,7 +209,7 @@ export async function streamDecryptRecordsFromFile({
         const stat = fs.fstatSync(fd);
         if (stat.size < 64) throw new Error('Invalid or truncated encrypted backup archive.');
 
-        const prefixBuf = Buffer.alloc(Math.min(stat.size, 4096));
+        const prefixBuf = Buffer.alloc(Math.min(stat.size, MAX_HEADER_BYTES));
         fs.readSync(fd, prefixBuf, 0, prefixBuf.length, 0);
 
         if (!prefixBuf.subarray(0, 8).equals(ENVELOPE_MAGIC)) {
@@ -209,17 +226,20 @@ export async function streamDecryptRecordsFromFile({
         const noncePrefix = prefixBuf.subarray(offset, offset + 4);
         offset += 4;
 
-        const keyIdRes = decodeLpString(prefixBuf, offset);
+        const keyIdRes = decodeLpString(prefixBuf, offset, MAX_KEY_ID_BYTES, 'keyId');
         const keyId = keyIdRes.value;
         offset = keyIdRes.nextOffset;
 
-        const backupIdRes = decodeLpString(prefixBuf, offset);
+        const backupIdRes = decodeLpString(prefixBuf, offset, MAX_BACKUP_ID_BYTES, 'backupId');
         const backupId = backupIdRes.value;
         offset = backupIdRes.nextOffset;
 
         if (offset + 2 > prefixBuf.length) throw new Error('Truncated ephemeral key length.');
         const spkiLen = prefixBuf.readUInt16BE(offset);
         offset += 2;
+        if (spkiLen === 0 || spkiLen > MAX_SPKI_BYTES) {
+            throw new Error(`Invalid ephemeral public key length (${spkiLen} bytes).`);
+        }
         if (offset + spkiLen > prefixBuf.length) throw new Error('Truncated ephemeral public key.');
         const ephemeralSpki = prefixBuf.subarray(offset, offset + spkiLen);
         offset += spkiLen;
@@ -287,15 +307,22 @@ export async function streamDecryptRecordsFromFile({
             fs.readSync(fd, metaAndTag, 0, 25, fileOffset);
             fileOffset += 25;
 
+            if (expectedSeq > MAX_CHUNK_SEQ) {
+                throw new Error(`Chunk sequence overflow: expected ${expectedSeq} exceeds 32-bit maximum.`);
+            }
             const seq = metaAndTag.readUInt32BE(0);
-            const isFinal = metaAndTag.readUInt8(4) === 1;
+            const rawFinal = metaAndTag.readUInt8(4);
+            if (rawFinal !== 0 && rawFinal !== 1) {
+                throw new Error(`Invalid chunk finality flag: 0x${rawFinal.toString(16).padStart(2, '0')}.`);
+            }
+            const isFinal = rawFinal === 1;
             const ctLen = metaAndTag.readUInt32BE(5);
             const tag = metaAndTag.subarray(9, 25);
 
             if (seq !== expectedSeq) {
                 throw new Error(`Chunk sequence error: expected ${expectedSeq}, got ${seq}.`);
             }
-            if (ctLen > CHUNK_SIZE + 1024 || fileOffset + ctLen > stat.size) {
+            if (ctLen > CHUNK_SIZE || fileOffset + ctLen > stat.size) {
                 throw new Error('Truncated or oversized encrypted chunk payload.');
             }
 

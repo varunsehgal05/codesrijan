@@ -24,8 +24,21 @@ const DIAGNOSTIC_REDACT_KEYS = new Set([
     'passwordHash', 'tokenHash', 'sessionTokenHash', 'verificationHash',
     'email', 'coordinatorEmail', 'coordinatorPhone', 'phone', 'upiId', 'transactionReference',
     'name', 'fullName', 'coordinatorName', 'payeeName', 'college', 'branch',
-    'message', 'content', 'filename', 'metadata'
+    'message', 'content', 'filename', 'metadata',
+    'notes', 'note', 'comment', 'comments', 'description', 'reason',
+    'institution', 'organization', 'whatsapp', 'mobile', 'payeeUpi', 'utr'
 ]);
+
+const EMAIL_IN_TEXT_RE = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
+const PHONE_IN_TEXT_RE = /(?:\+\d{1,3}[\s.-]?\d{6,14}|\b(?:\d{3}[\s.-]\d{3}[\s.-]\d{4}|\d{10,12})\b)/g;
+const ISO_DATE_OR_OID_RE = /^(?:[0-9a-fA-F]{24}|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?)$/;
+
+function redactInlinePii(str) {
+    if (ISO_DATE_OR_OID_RE.test(str)) return str;
+    return str
+        .replace(EMAIL_IN_TEXT_RE, '[REDACTED_EMAIL]')
+        .replace(PHONE_IN_TEXT_RE, '[REDACTED_PHONE]');
+}
 
 function getGitSha() {
     try {
@@ -41,10 +54,20 @@ export function sanitizeDiagnosticValue(val, keyName = '') {
     if (keyName && DIAGNOSTIC_REDACT_KEYS.has(keyName)) {
         return '[REDACTED]';
     }
+    if (typeof val === 'string') {
+        return redactInlinePii(val);
+    }
     if (Array.isArray(val)) {
         return val.map((item) => sanitizeDiagnosticValue(item));
     }
-    if (val && typeof val === 'object' && !(val instanceof Date) && !Buffer.isBuffer(val) && val.constructor === Object) {
+    if (
+        val &&
+        typeof val === 'object' &&
+        !(val instanceof Date) &&
+        !Buffer.isBuffer(val) &&
+        !val._bsontype &&
+        (val.constructor === Object || Object.getPrototypeOf(val) === null)
+    ) {
         const out = {};
         for (const [k, v] of Object.entries(val)) {
             out[k] = sanitizeDiagnosticValue(v, k);
@@ -196,7 +219,7 @@ export async function runBackup({
 
                     const col = db.collection(name);
                     const indexes = await col.indexes();
-                    await writeFrame(REC_COLLECTION, Buffer.from(BSON.serialize({ name })));
+                    await writeFrame(REC_COLLECTION, Buffer.from(BSON.serialize({ name, options: colInfo.options || {} })));
 
                     for (const idx of indexes) {
                         if (idx.name === '_id_') continue;
