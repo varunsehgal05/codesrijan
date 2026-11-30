@@ -69,6 +69,23 @@ async function run() {
     assert.equal(appErr.error.includes('Unsupported template'), true);
     results.push({ name: 'A4. Apps Script 400 unsupported action handled', status: 'PASS' });
 
+    // Transport HTTP 200 with ContentService application-level rejection (statusCode: 403)
+    globalThis.fetch = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        success: false,
+        statusCode: 403,
+        code: 'FORBIDDEN_RECIPIENT',
+        error: 'Recipient is not authorized for this administrative template.',
+      }),
+    });
+    const contentServiceErr = await dispatchViaAppsScript('host_event_proposal', 'other@evil.com', {});
+    assert.equal(contentServiceErr.success, false);
+    assert.equal(contentServiceErr.status, 403);
+    assert.equal(contentServiceErr.code, 'FORBIDDEN_RECIPIENT');
+    results.push({ name: 'A4b. ContentService HTTP 200 + success:false handled', status: 'PASS' });
+
     // HTTP 502 rejection
     globalThis.fetch = async () => ({
       ok: false,
