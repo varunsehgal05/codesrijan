@@ -179,11 +179,14 @@ export const dispatchViaAppsScript = async (template, to, data = {}) => {
         } else {
             const rawErr = resData && typeof resData.error === 'string' ? resData.error : `Relay HTTP ${response.status} rejected request`;
             const errStr = rawErr.replace(/[\r\n]+/g, ' ').slice(0, 160);
-            console.error('[APPS SCRIPT RELAY FAULT] HTTP %s for %s: %s', response.status, maskEmail(to), errStr);
+            const errCode = resData && typeof resData.code === 'string' ? resData.code : undefined;
+            const effectiveStatus = resData && typeof resData.statusCode === 'number' ? resData.statusCode : response.status;
+            console.error('[APPS SCRIPT RELAY FAULT] HTTP %s (%s) for %s: %s', effectiveStatus, errCode || 'REJECTED', maskEmail(to), errStr);
             return {
                 success: false,
                 provider: 'apps_script',
-                status: response.status,
+                status: effectiveStatus,
+                code: errCode,
                 error: errStr
             };
         }

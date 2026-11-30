@@ -64,21 +64,21 @@ function doPost(e) {
     var signature = auth.signature || (e.parameter && e.parameter.signature);
 
     if (!timestamp || !nonce || !signature) {
-      return jsonResponse(401, { success: false, error: 'Missing HMAC authentication tokens (timestamp, nonce, signature).' });
+      return jsonResponse(401, { success: false, code: 'MISSING_AUTH', error: 'Missing HMAC authentication tokens (timestamp, nonce, signature).' });
     }
 
     // 2. Validate Timestamp (Max 5 minutes clock skew)
     var now = new Date().getTime();
     var reqTime = parseInt(timestamp, 10);
     if (isNaN(reqTime) || Math.abs(now - reqTime) > 300000) {
-      return jsonResponse(401, { success: false, error: 'Request expired or clock drift exceeds 5 minutes.' });
+      return jsonResponse(401, { success: false, code: 'REQUEST_EXPIRED', error: 'Request expired or clock drift exceeds 5 minutes.' });
     }
 
     // 3. Replay Defense using CacheService
     var cache = CacheService.getScriptCache();
     var cacheKey = 'nonce_' + nonce;
     if (cache.get(cacheKey)) {
-      return jsonResponse(409, { success: false, error: 'Replay detected: nonce has already been consumed.' });
+      return jsonResponse(409, { success: false, code: 'REPLAY_DETECTED', error: 'Replay detected: nonce has already been consumed.' });
     }
 
     // 4. Verify HMAC-SHA256 Signature
@@ -92,7 +92,7 @@ function doPost(e) {
     var expectedSignatureHex = bytesToHex(expectedSignatureBytes);
 
     if (expectedSignatureHex.toLowerCase() !== signature.trim().toLowerCase()) {
-      return jsonResponse(403, { success: false, error: 'Invalid cryptographic signature.' });
+      return jsonResponse(403, { success: false, code: 'INVALID_SIGNATURE', error: 'Invalid cryptographic signature.' });
     }
     // Consume only authenticated nonces; forged requests must not poison replay tracking.
     cache.put(cacheKey, 'consumed', 600);
@@ -100,25 +100,40 @@ function doPost(e) {
     // 5. Validate Recipient Email
     var emailRegex = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
     if (!emailRegex.test(to)) {
-      return jsonResponse(400, { success: false, error: 'Invalid recipient email address syntax.' });
+      return jsonResponse(400, { success: false, code: 'INVALID_RECIPIENT', error: 'Invalid recipient email address syntax.' });
     }
-    if (template === 'payment_review_notification') {
+    if (template === 'payment_review_notification' || template === 'host_event_proposal') {
       var adminEmail = PropertiesService.getScriptProperties().getProperty('ADMIN_NOTIFICATION_EMAIL');
-      if (!adminEmail || to.toLowerCase() !== adminEmail.trim().toLowerCase()) {
-        return jsonResponse(403, { success: false, error: 'Payment notifications require the configured administrator recipient.' });
+      if (!adminEmail || !emailRegex.test(adminEmail.trim())) {
+        return jsonResponse(500, { success: false, code: 'ADMIN_EMAIL_UNCONFIGURED', error: 'Administrator notification email is not configured.' });
+      }
+      if (to.toLowerCase() !== adminEmail.trim().toLowerCase()) {
+        return jsonResponse(403, { success: false, code: 'FORBIDDEN_RECIPIENT', error: 'Recipient is not authorized for this administrative template.' });
       }
     }
 
     // 6. Check Google Mail Quota
     var remainingQuota = MailApp.getRemainingDailyQuota();
     if (remainingQuota < 1) {
-      return jsonResponse(429, { success: false, error: 'Daily Google Mail quota exhausted. Quota resets at midnight PST.' });
+      return jsonResponse(429, { success: false, code: 'QUOTA_EXHAUSTED', error: 'Daily Google Mail quota exhausted. Quota resets at midnight PST.' });
     }
 
     // 7. Render Authorized Template Only (Strict Whitelist)
+    var knownTemplates = [
+      'payment_review_notification',
+      'verification_otp',
+      'password_reset',
+      'welcome',
+      'payment_approved',
+      'payment_rejected',
+      'host_event_proposal'
+    ];
+    if (knownTemplates.indexOf(template) === -1) {
+      return jsonResponse(400, { success: false, code: 'UNSUPPORTED_TEMPLATE', error: 'Unsupported email template.' });
+    }
     var emailContent = renderTemplate(template, data);
     if (!emailContent) {
-      return jsonResponse(400, { success: false, error: 'Unsupported template: ' + template });
+      return jsonResponse(400, { success: false, code: 'INVALID_TEMPLATE_PAYLOAD', error: 'Invalid or rejected template payload.' });
     }
 
     // 8. Dispatch Email via MailApp
@@ -298,7 +313,20 @@ function renderTemplate(template, data) {
   }
 
   if (template === 'host_event_proposal') {
-    var eventName = escapeHtml(data.name || 'Untitled Event');
+    if (typeof data.name !== 'string') return null;
+    var cleanEventName = data.name.replace(/[\x00-\x1F\x7F]+/g, ' ').trim();
+    if (!cleanEventName) return null;
+    if (cleanEventName.length > 140) cleanEventName = cleanEventName.slice(0, 140).trim();
+
+    var rawFrontend = PropertiesService.getScriptProperties().getProperty('FRONTEND_URL');
+    var trustedOrigin = resolveTrustedHttpsOrigin(rawFrontend);
+    if (!trustedOrigin) return null;
+    var expectedReviewUrl = trustedOrigin + '/admin/hackathons';
+    if (typeof data.reviewUrl === 'string' && data.reviewUrl.trim() !== expectedReviewUrl) {
+      return null;
+    }
+
+    var eventName = escapeHtml(cleanEventName);
     var institutionName = escapeHtml(data.institutionName || 'Not specified');
     var coordinatorName = escapeHtml(data.coordinatorName || 'Not specified');
     var coordinatorEmail = escapeHtml(data.coordinatorEmail || 'Not specified');
@@ -307,11 +335,10 @@ function renderTemplate(template, data) {
     var venue = escapeHtml(data.venue || 'Online Arena');
     var entryType = escapeHtml(data.entryType || 'FREE');
     var hackathonId = escapeHtml(data.hackathonId || '');
-    var rawReviewUrl = (data.reviewUrl || '').trim();
-    var reviewHref = (rawReviewUrl.indexOf('https://') === 0 || rawReviewUrl.indexOf('http://') === 0) ? escapeHtml(rawReviewUrl) : 'https://codesrijan-nine.vercel.app/admin/hackathons';
+    var reviewHref = escapeHtml(expectedReviewUrl);
 
     return {
-      subject: 'CodeSrijan [HOST EVENT REQUEST]: ' + String(data.name || 'Untitled Event'),
+      subject: 'CodeSrijan [HOST EVENT REQUEST]: ' + cleanEventName,
       html: '<table cellpadding="0" cellspacing="0" border="0" width="100%" style="background-color: #0B0F14; padding: 32px 16px; font-family: Helvetica, Arial, sans-serif;">' +
         '<tr><td align="center">' +
         '<table cellpadding="0" cellspacing="0" border="0" width="100%" style="max-width: 620px; background-color: #121A26; border: 2px solid #223249; border-radius: 8px; overflow: hidden;">' +
@@ -339,6 +366,15 @@ function renderTemplate(template, data) {
   return null;
 }
 
+function resolveTrustedHttpsOrigin(rawUrl) {
+  if (typeof rawUrl !== 'string') return null;
+  var trimmed = rawUrl.trim().replace(/\/+$/, '');
+  if (!trimmed || trimmed.indexOf('@') !== -1) return null;
+  var match = /^https:\/\/([a-zA-Z0-9.-]+(?::\d{1,5})?)$/.exec(trimmed);
+  if (!match) return null;
+  return 'https://' + match[1];
+}
+
 function bytesToHex(bytes) {
   var hex = '';
   for (var i = 0; i < bytes.length; i++) {
@@ -354,7 +390,8 @@ function escapeHtml(value) {
 }
 
 function jsonResponse(statusCode, data) {
-  var output = ContentService.createTextOutput(JSON.stringify(data));
+  var payload = Object.assign({ statusCode: statusCode }, data);
+  var output = ContentService.createTextOutput(JSON.stringify(payload));
   output.setMimeType(ContentService.MimeType.JSON);
   return output;
 }

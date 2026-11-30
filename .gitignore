@@ -63,6 +63,7 @@ server/*.tmp
 !tests/smoke.mjs
 !tests/security-regression.mjs
 !tests/email-delivery.mjs
+!tests/apps-script-relay.mjs
 *.png
 !public/*.png
 !public/**/*.png
