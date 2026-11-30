@@ -12,7 +12,7 @@ import {
   sha256File,
 } from '../server/lib/backupCrypto.mjs';
 import { runBackup } from '../server/export_backup_free.mjs';
-import { restoreBackup, validateRestoredGridFs } from '../server/restore_backup.mjs';
+import { restoreBackup, validateRestoredGridFs, verifyStagingCredentials } from '../server/restore_backup.mjs';
 
 const requireFromServer = createRequire(new URL('../server/package.json', import.meta.url));
 const { BSON } = requireFromServer('bson');
@@ -26,6 +26,11 @@ const perfMeasurements = [];
 async function run() {
   const mongod = await MongoMemoryServer.create();
   const uri = mongod.getUri();
+  const baseIso = {
+    productionMongoUri: 'mongodb://prod.example.invalid:27017',
+    stagingClusterAllowlist: new URL(uri.replace(/^mongodb:\/\//, 'http://')).hostname,
+    allowUnauthenticatedLocal: true,
+  };
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codesrijan-bk-v2-'));
   const key1 = generateBackupKeyPair();
   const key2 = generateBackupKeyPair();
@@ -120,11 +125,11 @@ async function run() {
       /cannot match production MONGO_URI/
     );
     await assert.rejects(
-      () => restoreBackup({ stagingMongoUri: uri, targetDbName: 'codesrijan', manifestPath: recBackup.manifestPath, archivePath: recBackup.archivePath, privateKeyRing: keyRing }),
+      () => restoreBackup({ ...baseIso, stagingMongoUri: uri, targetDbName: 'codesrijan', manifestPath: recBackup.manifestPath, archivePath: recBackup.archivePath, privateKeyRing: keyRing }),
       /SAFETY GUARD/
     );
     await assert.rejects(
-      () => restoreBackup({ stagingMongoUri: uri, targetDbName: 'staging_diag', manifestPath: diagBackup.manifestPath, archivePath: diagBackup.archivePath, privateKeyRing: keyRing }),
+      () => restoreBackup({ ...baseIso, stagingMongoUri: uri, targetDbName: 'staging_diag', manifestPath: diagBackup.manifestPath, archivePath: diagBackup.archivePath, privateKeyRing: keyRing }),
       /MODE GUARD/
     );
     results.push({ name: '3. Restore isolation (STAGING_MONGO_URI, cluster, prod DB, diagnostic)', status: 'PASS' });
@@ -133,15 +138,15 @@ async function run() {
     const tamperedManifestPath = path.join(tempDir, 'tampered.manifest.json');
     fs.writeFileSync(tamperedManifestPath, JSON.stringify({ ...recBackup.manifest, gitSha: 'tampered-sha' }));
     await assert.rejects(
-      () => restoreBackup({ stagingMongoUri: uri, targetDbName: 'staging_tamper', manifestPath: tamperedManifestPath, archivePath: recBackup.archivePath, privateKeyRing: keyRing }),
+      () => restoreBackup({ ...baseIso, stagingMongoUri: uri, targetDbName: 'staging_tamper', manifestPath: tamperedManifestPath, archivePath: recBackup.archivePath, privateKeyRing: keyRing }),
       /External manifest tampered/
     );
     await assert.rejects(
-      () => restoreBackup({ stagingMongoUri: uri, targetDbName: 'staging_unknown_key', manifestPath: recBackup.manifestPath, archivePath: recBackup.archivePath, privateKeyRing: { [key2Id]: key2.privateKey } }),
+      () => restoreBackup({ ...baseIso, stagingMongoUri: uri, targetDbName: 'staging_unknown_key', manifestPath: recBackup.manifestPath, archivePath: recBackup.archivePath, privateKeyRing: { [key2Id]: key2.privateKey } }),
       /No private recovery key available/
     );
     await assert.rejects(
-      () => restoreBackup({ stagingMongoUri: uri, targetDbName: 'staging_wrong_key', manifestPath: recBackup.manifestPath, archivePath: recBackup.archivePath, privateKeyPem: key2.privateKey }),
+      () => restoreBackup({ ...baseIso, stagingMongoUri: uri, targetDbName: 'staging_wrong_key', manifestPath: recBackup.manifestPath, archivePath: recBackup.archivePath, privateKeyPem: key2.privateKey }),
       /Unsupported state or unable to authenticate data/
     );
     results.push({ name: '4. Authenticated manifest, unknown keyId & wrong key rejection', status: 'PASS' });
@@ -154,12 +159,13 @@ async function run() {
     const truncManifestPath = path.join(tempDir, 'truncated.manifest.json');
     fs.writeFileSync(truncManifestPath, JSON.stringify(truncManifest));
     await assert.rejects(
-      () => restoreBackup({ stagingMongoUri: uri, targetDbName: 'staging_trunc', manifestPath: truncManifestPath, archivePath: truncPath, privateKeyRing: keyRing })
+      () => restoreBackup({ ...baseIso, stagingMongoUri: uri, targetDbName: 'staging_trunc', manifestPath: truncManifestPath, archivePath: truncPath, privateKeyRing: keyRing })
     );
     results.push({ name: '5. Truncated archive rejected & failed staging cleaned up', status: 'PASS' });
 
-    // 6. Valid staging restore with keyRing (old key1Id) + non-empty target refusal
+    // 6. Valid staging restore with keyRing (old key1Id) + non-empty target refusal + explicit confirmation
     const restoreReport = await restoreBackup({
+      ...baseIso,
       stagingMongoUri: uri,
       targetDbName: 'staging_v2_ok',
       manifestPath: recBackup.manifestPath,
@@ -169,10 +175,21 @@ async function run() {
     assert.equal(restoreReport.status, 'RESTORED_STAGING');
     assert.equal(restoreReport.gridfsValidation.verifiedFiles[0].sha256, expectedGridSha);
     await assert.rejects(
-      () => restoreBackup({ stagingMongoUri: uri, targetDbName: 'staging_v2_ok', manifestPath: recBackup.manifestPath, archivePath: recBackup.archivePath, privateKeyRing: keyRing }),
+      () => restoreBackup({ ...baseIso, stagingMongoUri: uri, targetDbName: 'staging_v2_ok', manifestPath: recBackup.manifestPath, archivePath: recBackup.archivePath, privateKeyRing: keyRing }),
       /is not empty/
     );
-    results.push({ name: '6. Key-ring restore, GridFS verification & non-empty target refusal', status: 'PASS' });
+    const forceReport = await restoreBackup({
+      ...baseIso,
+      stagingMongoUri: uri,
+      targetDbName: 'staging_v2_ok',
+      forceEmptyStaging: true,
+      confirmTargetDb: 'staging_v2_ok',
+      manifestPath: recBackup.manifestPath,
+      archivePath: recBackup.archivePath,
+      privateKeyRing: keyRing,
+    });
+    assert.equal(forceReport.status, 'RESTORED_STAGING');
+    results.push({ name: '6. Key-ring restore, GridFS verification, non-empty refusal & explicit confirm', status: 'PASS' });
 
     // 7. Key rotation: new backup with key2 still decrypts via keyRing
     const rotBackup = await runBackup({
@@ -184,6 +201,7 @@ async function run() {
       keyId: key2Id,
     });
     const rotRestore = await restoreBackup({
+      ...baseIso,
       stagingMongoUri: uri,
       targetDbName: 'staging_v2_rotated',
       manifestPath: rotBackup.manifestPath,
@@ -193,43 +211,65 @@ async function run() {
     assert.equal(rotRestore.status, 'RESTORED_STAGING');
     results.push({ name: '7. Key rotation (key1 -> key2) verified', status: 'PASS' });
 
-    // 8. Multi-size streaming BSON + AEAD performance stress tests (17 MiB, 50 MiB, 100 MiB) using deterministic incompressible bytes
+    // 8. Multi-size full EXPORT -> ENCRYPT -> DECRYPT -> RESTORE -> VERIFY stress tests (17 MiB, 50 MiB, 100 MiB)
     const stressKey = crypto.createHash('sha256').update('codesrijan-deterministic-stress-seed').digest();
     const stressCipher = crypto.createCipheriv('aes-256-ctr', stressKey, Buffer.alloc(16, 0));
     const incompressible1MiB = stressCipher.update(Buffer.alloc(1024 * 1024));
+    const incompressible1MiBSha = crypto.createHash('sha256').update(incompressible1MiB).digest('hex');
     for (const targetMiB of [17, 50, 100]) {
-      const perfPath = path.join(tempDir, `perf-${targetMiB}mb.enc`);
-      const docBuf = Buffer.from(BSON.serialize({ _id: new mongoose.Types.ObjectId(), chunk: incompressible1MiB }));
+      const stressSrcDb = `stress_src_${targetMiB}`;
+      const stressStgDb = `stress_stg_${targetMiB}`;
+      const sConn = await mongoose.createConnection(uri, { dbName: stressSrcDb }).asPromise();
+      const sBucket = new mongoose.mongo.GridFSBucket(sConn.db, { bucketName: 'paymentProofs' });
+      for (let i = 0; i < targetMiB; i++) {
+        await new Promise((resolve, reject) => {
+          const up = sBucket.openUploadStream(`stress-${i}.bin`);
+          up.on('finish', resolve);
+          up.on('error', reject);
+          up.end(incompressible1MiB);
+        });
+      }
+      await sConn.close();
 
-      const t0 = Date.now();
-      await streamEncryptRecordsToFile({
-        outputPath: perfPath,
+      const tExp0 = Date.now();
+      const sBackup = await runBackup({
+        mongoUri: uri,
+        dbName: stressSrcDb,
+        mode: 'recovery',
+        outputDir: tempDir,
         publicKeyPem: key2.publicKey,
         keyId: key2Id,
-        backupId: `perf-${targetMiB}`,
-        writeRecordsFn: async (writeFrame) => {
-          for (let i = 0; i < targetMiB; i++) {
-            await writeFrame(0x04, docBuf);
-          }
-        },
       });
-      const exportMs = Date.now() - t0;
+      const exportMs = Date.now() - tExp0;
 
       let decodedCount = 0;
-      const t1 = Date.now();
+      const tDec0 = Date.now();
       await streamDecryptRecordsFromFile({
-        archivePath: perfPath,
+        archivePath: sBackup.archivePath,
         privateKeyRing: keyRing,
         onRecord: async (recType) => {
           if (recType === 0x04) decodedCount += 1;
         },
       });
-      const decryptMs = Date.now() - t1;
-      assert.equal(decodedCount, targetMiB);
+      const decryptMs = Date.now() - tDec0;
+      assert.ok(decodedCount >= targetMiB);
+
+      const tRes0 = Date.now();
+      const sRestore = await restoreBackup({
+        ...baseIso,
+        stagingMongoUri: uri,
+        targetDbName: stressStgDb,
+        manifestPath: sBackup.manifestPath,
+        archivePath: sBackup.archivePath,
+        privateKeyRing: keyRing,
+      });
+      const restoreMs = Date.now() - tRes0;
+      assert.equal(sRestore.gridfsValidation.filesCount, targetMiB);
+      assert.ok(sRestore.gridfsValidation.verifiedFiles.every((f) => f.sha256 === incompressible1MiBSha));
 
       const rssMb = Math.round(process.resourceUsage().maxRSS / 1024);
-      const archiveBytes = fs.statSync(perfPath).size;
-      const inputBytes = targetMiB * docBuf.length;
+      const archiveBytes = fs.statSync(sBackup.archivePath).size;
+      const inputBytes = targetMiB * incompressible1MiB.length;
       perfMeasurements.push({
         aggregateMiB: targetMiB,
         inputBytes,
@@ -237,11 +277,19 @@ async function run() {
         compressionRatio: Number((archiveBytes / inputBytes).toFixed(4)),
         exportMs,
         decryptMs,
+        restoreMs,
         peakRssMiB: rssMb,
       });
-      fs.unlinkSync(perfPath);
+      fs.unlinkSync(sBackup.archivePath);
+      fs.unlinkSync(sBackup.manifestPath);
+      const dropSrc = await mongoose.createConnection(uri, { dbName: stressSrcDb }).asPromise();
+      await dropSrc.db.dropDatabase();
+      await dropSrc.close();
+      const dropStg = await mongoose.createConnection(uri, { dbName: stressStgDb }).asPromise();
+      await dropStg.db.dropDatabase();
+      await dropStg.close();
     }
-    results.push({ name: '8. Streaming >16 MiB (17, 50, 100 MiB) incompressible stress tests', status: 'PASS' });
+    results.push({ name: '8. Full EXPORT->ENCRYPT->DECRYPT->RESTORE->VERIFY (17, 50, 100 MiB)', status: 'PASS' });
 
     // 9. Production-host isolation even when accidentally included in STAGING_CLUSTER_ALLOWLIST & unrelated DB safety
     await assert.rejects(
@@ -272,7 +320,7 @@ async function run() {
     const unrelatedConn = await mongoose.createConnection(uri, { dbName: 'unrelated_keep_db' }).asPromise();
     await unrelatedConn.db.collection('keep').insertOne({ intact: true });
     await assert.rejects(
-      () => restoreBackup({ stagingMongoUri: uri, targetDbName: 'stg_fail_iso', manifestPath: truncManifestPath, archivePath: truncPath, privateKeyRing: keyRing })
+      () => restoreBackup({ ...baseIso, stagingMongoUri: uri, targetDbName: 'stg_fail_iso', manifestPath: truncManifestPath, archivePath: truncPath, privateKeyRing: keyRing })
     );
     assert.equal(await unrelatedConn.db.collection('keep').countDocuments(), 1);
     await unrelatedConn.close();
@@ -315,7 +363,7 @@ async function run() {
     await metaConn.db.collection('validated_items').createIndex({ createdAt: 1 }, { expireAfterSeconds: 1800, name: 'ttl_items' });
     await metaConn.close();
     const metaBackup = await runBackup({ mongoUri: uri, dbName: 'meta_src_17', mode: 'recovery', outputDir: tempDir, publicKeyPem: key2.publicKey, keyId: key2Id });
-    await restoreBackup({ stagingMongoUri: uri, targetDbName: 'meta_stg_17', manifestPath: metaBackup.manifestPath, archivePath: metaBackup.archivePath, privateKeyRing: keyRing });
+    await restoreBackup({ ...baseIso, stagingMongoUri: uri, targetDbName: 'meta_stg_17', manifestPath: metaBackup.manifestPath, archivePath: metaBackup.archivePath, privateKeyRing: keyRing });
     const metaStgConn = await mongoose.createConnection(uri, { dbName: 'meta_stg_17' }).asPromise();
     const stgColInfo = (await metaStgConn.db.listCollections({ name: 'validated_items' }).toArray())[0];
     assert.ok(stgColInfo?.options?.validator?.$jsonSchema, 'Collection validator must be preserved');
@@ -365,6 +413,7 @@ async function run() {
     await assert.rejects(
       () =>
         restoreBackup({
+          ...baseIso,
           stagingMongoUri: 'not-a-mongo-uri',
           targetDbName: 'stg_bad_uri',
           manifestPath: recBackup.manifestPath,
@@ -374,9 +423,8 @@ async function run() {
       /Invalid STAGING_MONGO_URI/
     );
     const approvedAllowlistReport = await restoreBackup({
+      ...baseIso,
       stagingMongoUri: uri,
-      productionMongoUri: 'mongodb://prod.example.invalid:27017',
-      stagingClusterAllowlist: new URL(uri.replace(/^mongodb:\/\//, 'http://')).hostname,
       targetDbName: 'stg_approved_allowlist',
       manifestPath: recBackup.manifestPath,
       archivePath: recBackup.archivePath,
@@ -400,7 +448,7 @@ async function run() {
     );
     await advConn.close();
     const advBackup = await runBackup({ mongoUri: uri, dbName: 'adv_src_18', mode: 'recovery', outputDir: tempDir, publicKeyPem: key2.publicKey, keyId: key2Id });
-    await restoreBackup({ stagingMongoUri: uri, targetDbName: 'adv_stg_18', manifestPath: advBackup.manifestPath, archivePath: advBackup.archivePath, privateKeyRing: keyRing });
+    await restoreBackup({ ...baseIso, stagingMongoUri: uri, targetDbName: 'adv_stg_18', manifestPath: advBackup.manifestPath, archivePath: advBackup.archivePath, privateKeyRing: keyRing });
     const advStgConn = await mongoose.createConnection(uri, { dbName: 'adv_stg_18' }).asPromise();
     const advColInfo = (await advStgConn.db.listCollections({ name: 'capped_events' }).toArray())[0];
     assert.equal(advColInfo?.options?.capped, true);
@@ -454,6 +502,126 @@ async function run() {
       /Truncated or oversized encrypted chunk payload/
     );
     results.push({ name: '15. Archive boundaries (256B max header, 257B reject, version, ctLen>64KiB)', status: 'PASS' });
+
+    // 16. Fail-closed missing cluster identity, mongodb+srv:// handling & non-protected prod DB name
+    await assert.rejects(
+      () =>
+        restoreBackup({
+          stagingMongoUri: uri,
+          productionMongoUri: '',
+          stagingClusterAllowlist: '127.0.0.1',
+          targetDbName: 'stg_missing_prod_id',
+          manifestPath: recBackup.manifestPath,
+          archivePath: recBackup.archivePath,
+          privateKeyRing: keyRing,
+        }),
+      /Production cluster identity/
+    );
+    await assert.rejects(
+      () =>
+        restoreBackup({
+          stagingMongoUri: uri,
+          productionMongoUri: 'mongodb://prod.example.invalid:27017',
+          stagingClusterAllowlist: '',
+          targetDbName: 'stg_missing_allowlist',
+          manifestPath: recBackup.manifestPath,
+          archivePath: recBackup.archivePath,
+          privateKeyRing: keyRing,
+        }),
+      /STAGING_CLUSTER_ALLOWLIST is required/
+    );
+    await assert.rejects(
+      () =>
+        restoreBackup({
+          stagingMongoUri: 'mongodb+srv://stg:pass@cluster0.prod.mongodb.net/stg',
+          productionMongoUri: 'mongodb+srv://prod:pass@cluster0.prod.mongodb.net/codesrijan',
+          stagingClusterAllowlist: 'cluster0.prod.mongodb.net',
+          targetDbName: 'stg_srv_overlap',
+          manifestPath: recBackup.manifestPath,
+          archivePath: recBackup.archivePath,
+          privateKeyRing: keyRing,
+        }),
+      /production cluster host/
+    );
+    await assert.rejects(
+      () =>
+        restoreBackup({
+          ...baseIso,
+          stagingMongoUri: uri,
+          productionDbName: 'custom_prod_archive',
+          targetDbName: 'custom_prod_archive',
+          manifestPath: recBackup.manifestPath,
+          archivePath: recBackup.archivePath,
+          privateKeyRing: keyRing,
+        }),
+      /protected production database/
+    );
+    results.push({ name: '16. Fail-closed missing identity, mongodb+srv:// & custom prod DB name', status: 'PASS' });
+
+    // 17. Staging credential & least-privilege verification (broad, custom, insufficient, unauthenticated remote)
+    assert.throws(
+      () => verifyStagingCredentials({ authInfo: { authenticatedUsers: [] } }, 'stg_db', { allowUnauthenticatedLocal: true, stagingHosts: ['staging.mongodb.net'] }),
+      /requires an authenticated least-privilege MongoDB user/
+    );
+    assert.throws(
+      () =>
+        verifyStagingCredentials(
+          {
+            authInfo: {
+              authenticatedUsers: [{ user: 'stg_user', db: 'admin' }],
+              authenticatedUserRoles: [{ role: 'readWriteAnyDatabase', db: 'admin' }],
+              authenticatedUserPrivileges: [{ resource: { db: '', collection: '' }, actions: ['insert'] }],
+            },
+          },
+          'stg_db'
+        ),
+      /broad\/production-wide MongoDB role/
+    );
+    assert.throws(
+      () =>
+        verifyStagingCredentials(
+          {
+            authInfo: {
+              authenticatedUsers: [{ user: 'staging_custom', db: 'admin' }],
+              authenticatedUserRoles: [{ role: 'custom_hidden_admin', db: 'admin' }],
+              authenticatedUserPrivileges: [
+                { resource: { db: 'stg_db', collection: '' }, actions: ['find', 'insert', 'createCollection', 'createIndex', 'dropCollection'] },
+                { resource: { db: 'codesrijan', collection: '' }, actions: ['insert', 'remove'] },
+              ],
+            },
+          },
+          'stg_db'
+        ),
+      /non-target database/
+    );
+    assert.throws(
+      () =>
+        verifyStagingCredentials(
+          {
+            authInfo: {
+              authenticatedUsers: [{ user: 'stg_ro', db: 'stg_db' }],
+              authenticatedUserRoles: [{ role: 'read', db: 'stg_db' }],
+              authenticatedUserPrivileges: [{ resource: { db: 'stg_db', collection: '' }, actions: ['find'] }],
+            },
+          },
+          'stg_db'
+        ),
+      /Insufficiently privileged staging account/
+    );
+    const credOk = verifyStagingCredentials(
+      {
+        authInfo: {
+          authenticatedUsers: [{ user: 'stg_restore_bot', db: 'stg_db' }],
+          authenticatedUserRoles: [{ role: 'readWrite', db: 'stg_db' }, { role: 'dbAdmin', db: 'stg_db' }],
+          authenticatedUserPrivileges: [
+            { resource: { db: 'stg_db', collection: '' }, actions: ['find', 'insert', 'update', 'remove', 'createCollection', 'createIndex', 'dropCollection', 'dropDatabase'] },
+          ],
+        },
+      },
+      'stg_db'
+    );
+    assert.equal(credOk.mode, 'authenticated-least-privilege');
+    results.push({ name: '17. Staging credential & least-privilege verification (broad/custom/RO/valid)', status: 'PASS' });
 
     console.table(results);
     console.table(perfMeasurements);

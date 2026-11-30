@@ -12,6 +12,79 @@ const __dirname = path.dirname(__filename);
 
 const PROTECTED_PRODUCTION_DBS = new Set(['codesrijan', 'production', 'prod']);
 const EPHEMERAL_AUTH_COLLECTIONS = ['sessions', 'emailverifications', 'passwordresettokens'];
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
+const FORBIDDEN_BROAD_ROLES = new Set([
+    'root',
+    'readWriteAnyDatabase',
+    'dbAdminAnyDatabase',
+    'userAdminAnyDatabase',
+    'readAnyDatabase',
+    'clusterAdmin',
+    'clusterManager',
+    'clusterMonitor',
+    'hostManager',
+    'backup',
+    'restore'
+]);
+const REQUIRED_STAGING_ACTIONS = ['find', 'insert', 'createCollection', 'createIndex', 'dropCollection'];
+const WRITE_OR_ADMIN_ACTIONS = new Set([
+    'insert', 'update', 'remove', 'createCollection', 'createIndex', 'dropCollection',
+    'dropDatabase', 'collMod', 'convertToCapped', 'bypassDocumentValidation', 'createUser', 'grantRole'
+]);
+
+export function verifyStagingCredentials(connStatus, targetDbName, { allowUnauthenticatedLocal = false, stagingHosts = [] } = {}) {
+    const authInfo = connStatus?.authInfo || {};
+    const users = Array.isArray(authInfo.authenticatedUsers) ? authInfo.authenticatedUsers : [];
+    const roles = Array.isArray(authInfo.authenticatedUserRoles) ? authInfo.authenticatedUserRoles : [];
+    const privileges = Array.isArray(authInfo.authenticatedUserPrivileges) ? authInfo.authenticatedUserPrivileges : [];
+
+    if (users.length === 0) {
+        const allLoopback = stagingHosts.length > 0 && stagingHosts.every((h) => LOOPBACK_HOSTS.has(h));
+        if (allowUnauthenticatedLocal && allLoopback) {
+            return { mode: 'unauthenticated-loopback-test', users: [], roles: [] };
+        }
+        throw new Error('SAFETY GUARD: Staging restore requires an authenticated least-privilege MongoDB user.');
+    }
+
+    for (const r of roles) {
+        if (FORBIDDEN_BROAD_ROLES.has(r.role)) {
+            throw new Error(`SAFETY GUARD: Refusing broad/production-wide MongoDB role "${r.role}".`);
+        }
+    }
+
+    if (privileges.length === 0) {
+        throw new Error('SAFETY GUARD: Unable to verify effective MongoDB privileges (showPrivileges returned empty).');
+    }
+
+    const targetActions = new Set();
+    for (const priv of privileges) {
+        const res = priv?.resource || {};
+        const actions = Array.isArray(priv?.actions) ? priv.actions : [];
+        if (res.cluster === true || res.anyResource === true) {
+            throw new Error('SAFETY GUARD: Refusing staging credentials with cluster-wide privileges.');
+        }
+        if (res.db === '' && actions.some((a) => WRITE_OR_ADMIN_ACTIONS.has(a))) {
+            throw new Error('SAFETY GUARD: Refusing staging credentials with any-database write/admin privileges.');
+        }
+        if (res.db && res.db !== targetDbName && actions.some((a) => WRITE_OR_ADMIN_ACTIONS.has(a))) {
+            throw new Error(`SAFETY GUARD: Refusing staging credentials with write/admin privileges on non-target database "${res.db}".`);
+        }
+        if (res.db === targetDbName && (res.collection === '' || res.collection === undefined)) {
+            for (const a of actions) targetActions.add(a);
+        }
+    }
+
+    const missing = REQUIRED_STAGING_ACTIONS.filter((a) => !targetActions.has(a));
+    if (missing.length > 0) {
+        throw new Error(`SAFETY GUARD: Insufficiently privileged staging account on "${targetDbName}" (missing: ${missing.join(', ')}).`);
+    }
+
+    return {
+        mode: 'authenticated-least-privilege',
+        users: users.map((u) => `${u.user}@${u.db}`),
+        roles: roles.map((r) => `${r.role}@${r.db}`)
+    };
+}
 
 function extractMongoHosts(uri) {
     if (!uri || typeof uri !== 'string') return [];
@@ -170,14 +243,18 @@ export async function restoreBackup({
     manifestPath,
     archivePath,
     privateKeyPem = process.env.BACKUP_PRIVATE_KEY,
-    privateKeyRing = {}
+    privateKeyRing = {},
+    allowUnauthenticatedLocal = false
 } = {}) {
     const startMs = Date.now();
 
     if (!stagingMongoUri) {
         throw new Error('STAGING_MONGO_URI is required. Restore never falls back to MONGO_URI.');
     }
-    if (productionMongoUri && stagingMongoUri.trim() === productionMongoUri.trim()) {
+    if (!productionMongoUri) {
+        throw new Error('SAFETY GUARD: Production cluster identity (MONGO_URI / productionMongoUri) is required to verify staging isolation.');
+    }
+    if (stagingMongoUri.trim() === productionMongoUri.trim()) {
         throw new Error('SAFETY GUARD: STAGING_MONGO_URI cannot match production MONGO_URI.');
     }
     if (!targetDbName || typeof targetDbName !== 'string' || !/^[a-zA-Z0-9_-]{3,64}$/.test(targetDbName)) {
@@ -192,19 +269,28 @@ export async function restoreBackup({
     if (stagingHosts.length === 0) {
         throw new Error('SAFETY GUARD: Invalid STAGING_MONGO_URI (unable to extract target host).');
     }
-    if (productionMongoUri) {
-        const prodHosts = new Set(extractMongoHosts(productionMongoUri));
-        const overlap = stagingHosts.find((h) => prodHosts.has(h));
-        if (overlap) {
-            throw new Error(`SAFETY GUARD: Refusing to restore onto production cluster host "${overlap}".`);
-        }
+    const prodHostsList = extractMongoHosts(productionMongoUri);
+    if (prodHostsList.length === 0) {
+        throw new Error('SAFETY GUARD: Invalid productionMongoUri (unable to extract production hosts).');
     }
-    if (stagingClusterAllowlist) {
-        const allowedHosts = new Set(stagingClusterAllowlist.split(',').map((h) => h.trim().toLowerCase()).filter(Boolean));
-        const disallowed = stagingHosts.find((h) => !allowedHosts.has(h));
-        if (disallowed) {
-            throw new Error(`SAFETY GUARD: Staging host "${disallowed}" is not in STAGING_CLUSTER_ALLOWLIST.`);
-        }
+    const prodHosts = new Set(prodHostsList);
+    const overlap = stagingHosts.find((h) => prodHosts.has(h));
+    if (overlap) {
+        throw new Error(`SAFETY GUARD: Refusing to restore onto production cluster host "${overlap}".`);
+    }
+
+    const allowedHosts = new Set(
+        String(stagingClusterAllowlist || '')
+            .split(',')
+            .map((h) => h.trim().toLowerCase())
+            .filter(Boolean)
+    );
+    if (allowedHosts.size === 0) {
+        throw new Error('SAFETY GUARD: STAGING_CLUSTER_ALLOWLIST is required to verify approved staging cluster hosts.');
+    }
+    const disallowed = stagingHosts.find((h) => !allowedHosts.has(h));
+    if (disallowed) {
+        throw new Error(`SAFETY GUARD: Staging host "${disallowed}" is not in STAGING_CLUSTER_ALLOWLIST.`);
     }
 
     if (!manifestPath || !fs.existsSync(manifestPath)) {
@@ -233,6 +319,9 @@ export async function restoreBackup({
     let createdStaging = false;
     try {
         const db = conn.db;
+        const connStatus = await db.admin().command({ connectionStatus: 1, showPrivileges: true });
+        verifyStagingCredentials(connStatus, targetDbName, { allowUnauthenticatedLocal, stagingHosts });
+
         const existingCols = await db.listCollections().toArray();
         if (existingCols.length > 0) {
             if (!forceEmptyStaging || confirmTargetDb !== targetDbName) {
