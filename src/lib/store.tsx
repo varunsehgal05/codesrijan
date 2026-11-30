@@ -455,11 +455,13 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
 
             // Secondary role-specific parallel fetches
             const secondaryPromises: Promise<any>[] = [];
-            
+            const resolvedTeamForTasks = resolveUserTeam(teamsData, nextUser);
+            const taskTeamId = nextUser?.teamId || resolvedTeamForTasks?.id;
+
             // Team tasks
-            if (nextUser?.teamId && token) {
+            if (taskTeamId && token) {
                 secondaryPromises.push(
-                    axios.get(`${API_URL}/teams/${nextUser.teamId}/tasks`, authHeader).catch(() => ({ data: [] }))
+                    axios.get(`${API_URL}/teams/${taskTeamId}/tasks`, authHeader).catch(() => ({ data: [] }))
                 );
             } else {
                 secondaryPromises.push(Promise.resolve({ data: [] }));

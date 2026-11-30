@@ -50,8 +50,9 @@ function DashboardPage() {
     ));
 
     useEffect(() => {
-        if (userTeam?.leaderId === currentUser?.id) {
+        if (currentUser?.id && userTeam?.leaderId === currentUser.id) {
             const token = localStorage.getItem("codesrijan_auth_token");
+            if (!token) return;
             const API_URL = (import.meta.env.VITE_API_URL ? (import.meta.env.VITE_API_URL.endsWith('/api') ? import.meta.env.VITE_API_URL : import.meta.env.VITE_API_URL + '/api') : 'https://codesrijan-api-6tfr.onrender.com/api');
             const BASE = API_URL.endsWith('/api') ? API_URL : `${API_URL}/api`;
             axios.get(`${BASE}/teams/requests/me`, {
@@ -481,6 +482,10 @@ function DashboardPage() {
                                         {retryingConnection ? "RETRYING…" : "RETRY SQUAD LOAD"}
                                     </button>
                                 </section>
+                            ) : !isLoaded || (currentUser?.teamId && !userTeam && !teamsError) ? (
+                                <div className="bg-surface p-6 border-2 border-stark-black font-mono text-xs uppercase tracking-widest text-zinc-600">
+                                    SYNCING SQUAD ALLOCATION...
+                                </div>
                             ) : !userTeam ? (
                                 <div className="space-y-4">
                                     {Boolean((currentUser as any)?.teamLeaveCooldownUntil && new Date((currentUser as any).teamLeaveCooldownUntil).getTime() > Date.now()) && (

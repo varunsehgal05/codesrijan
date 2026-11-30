@@ -376,7 +376,7 @@ function WorkspaceHUD() {
       }
 
       handleCloseTaskModal();
-      await refetchData();
+      await refetchData(currentUser || undefined);
     } catch (err: any) {
       toast.error(err.response?.data?.message || "Failed to save objective.");
     } finally {
@@ -396,7 +396,7 @@ function WorkspaceHUD() {
       );
       setNewTaskTitle("");
       toast.success("Objective added to Backlog.");
-      await refetchData();
+      await refetchData(currentUser || undefined);
     } catch (e: any) { toast.error(e.response?.data?.message || "Task generation failed."); }
   };
 

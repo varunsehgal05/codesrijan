@@ -154,11 +154,30 @@ function Page6() {
     }
   };
 
+  useEffect(() => {
+    if (isLoaded && !currentUser) {
+      navigate({ to: "/login" });
+    }
+  }, [isLoaded, currentUser, navigate]);
+
   if (!isLoaded) {
     return (
       <main className="min-h-[60vh] flex items-center justify-center p-8">
         <div role="status" className="bg-white border-4 border-black p-6 font-mono font-bold uppercase shadow-[6px_6px_0_#000]">
           Loading squad access…
+        </div>
+      </main>
+    );
+  }
+
+  if (!currentUser) {
+    return (
+      <main className="min-h-[60vh] flex items-center justify-center p-8 text-center">
+        <div className="bg-pure-white p-8 brutal-border shadow-[8px_8px_0px_0px_rgba(0,0,0,1)] max-w-md">
+          <h2 className="font-display-lg text-2xl uppercase text-stark-black">AUTHENTICATION REQUIRED</h2>
+          <p className="font-code-snippet text-xs text-on-surface-variant mt-2 uppercase tracking-widest">
+            Redirecting to login to access Squad Command…
+          </p>
         </div>
       </main>
     );

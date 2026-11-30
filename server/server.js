@@ -462,7 +462,24 @@ const hostRequestRateLimiter = rateLimit({
         message: 'Too many host-event requests. Please wait a moment and try again.'
     }
 });
-app.use('/api/auth', authRateLimiter);
+const authReadRateLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    limit: 300,
+    standardHeaders: true,
+    legacyHeaders: false,
+    keyGenerator: getRateLimitKey,
+    validate: { xForwardedForHeader: false, keyGeneratorIpFallback: false },
+    message: {
+        success: false,
+        message: 'Too many session verification requests. Please wait a moment and try again.'
+    }
+});
+app.use('/api/auth', (req, res, next) => {
+    if (req.method === 'GET' && req.path === '/me') {
+        return authReadRateLimiter(req, res, next);
+    }
+    return authRateLimiter(req, res, next);
+});
 app.use('/api/hackathons/host-request', hostRequestRateLimiter);
 
 // Public Unauthenticated Health, Readiness & Version Probes for Render & Vercel

@@ -189,15 +189,22 @@ function ProblemsPage() {
     }
   };
 
-  // Filtered Hackathons based on search
+  // Filtered Hackathons based on search (keep current hackathon visible if any of its problems match)
   const filteredHackathons = useMemo(() => {
     if (!searchQuery.trim()) return genuineHackathons;
     const q = searchQuery.toLowerCase().trim();
-    return genuineHackathons.filter(h =>
-      (h.name || h.title || '').toLowerCase().includes(q) ||
-      (h.tagline || '').toLowerCase().includes(q)
+    const hasProblemMatch = problems.some(p =>
+      (p.title || '').toLowerCase().includes(q) ||
+      (p.description || '').toLowerCase().includes(q) ||
+      (p.domain || p.category || '').toLowerCase().includes(q)
     );
-  }, [genuineHackathons, searchQuery]);
+    const matched = genuineHackathons.filter(h =>
+      (h.name || h.title || '').toLowerCase().includes(q) ||
+      (h.tagline || '').toLowerCase().includes(q) ||
+      (hasProblemMatch && h.id === currentHackathon?.id)
+    );
+    return matched;
+  }, [genuineHackathons, searchQuery, problems, currentHackathon?.id]);
 
   // Filtered Problems based on track slot and query
   const filteredProblems = useMemo(() => {

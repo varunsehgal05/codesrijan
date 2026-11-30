@@ -24,6 +24,11 @@ interface Ticket {
 function SupportPage() {
   const { currentUser, users, isLoaded } = useAppStore();
   const navigate = useNavigate();
+  const [clientReady, setClientReady] = useState(false);
+
+  useEffect(() => {
+    setClientReady(true);
+  }, []);
 
   const [tickets, setTickets] = useState<Ticket[]>([]);
   const [loading, setLoading] = useState(false);
@@ -119,7 +124,7 @@ function SupportPage() {
     }
   };
 
-  if (!isLoaded && typeof window !== 'undefined' && localStorage.getItem("codesrijan_auth_token")) {
+  if (!isLoaded && clientReady && localStorage.getItem("codesrijan_auth_token")) {
     return (
       <div className="min-h-[60vh] flex flex-col items-center justify-center p-8 text-center">
         <div className="p-8 font-mono text-xs uppercase tracking-widest text-zinc-500 flex items-center gap-2">
