@@ -1,0 +1,54 @@
+# CodeSrijan — Prepared Encrypted Backup Workflow (INACTIVE UNTIL AUTHORIZED)
+#
+# To activate after owner approval:
+# 1. Uncomment the `schedule:` trigger below (recommended: daily at 02:00 UTC).
+# 2. Configure GitHub Repository Secrets:
+#    - MONGO_URI (read-only/backup Atlas user URI)
+#    - BACKUP_PUBLIC_KEY (X25519 public PEM; keep private key offline/separate)
+#    - BACKUP_S3_BUCKET / BACKUP_R2_ENDPOINT / AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY
+# 3. Configure retention lifecycle rule on the private bucket (e.g., 7 daily + 4 weekly)
+#    and backup-age alerting if newest manifest is > 26 hours old.
+
+name: Encrypted Database Backup (Prepared)
+
+on:
+  workflow_dispatch:
+  # schedule:
+  #   - cron: '0 2 * * *'
+
+concurrency:
+  group: codesrijan-encrypted-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    if: false # Disabled until explicitly authorized by repository owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: server/package-lock.json
+
+      - name: Install server dependencies
+        run: cd server && npm ci
+
+      - name: Run encrypted recovery backup
+        env:
+          MONGO_URI: ${{ secrets.MONGO_URI }}
+          MONGO_DB_NAME: codesrijan
+          BACKUP_PUBLIC_KEY: ${{ secrets.BACKUP_PUBLIC_KEY }}
+        run: |
+          mkdir -p /tmp/codesrijan-backups
+          node server/export_backup_free.mjs --mode=recovery
+
+      # - name: Upload encrypted archive & manifest to private object storage
+      #   run: aws s3 cp server/backups/ s3://${{ secrets.BACKUP_S3_BUCKET }}/ --recursive --exclude "*" --include "*.enc" --include "*.manifest.json"
+      #
+      # - name: Verify backup age & notify on failure
+      #   if: failure()
+      #   run: echo "Notify owner on backup failure"

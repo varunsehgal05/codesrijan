@@ -13,7 +13,8 @@
     "test:smoke": "node tests/smoke.mjs",
     "test:security": "node tests/security-regression.mjs",
     "test:email": "node tests/email-delivery.mjs",
-    "test:apps-script": "node tests/apps-script-relay.mjs"
+    "test:apps-script": "node tests/apps-script-relay.mjs",
+    "test:backup": "node tests/backup-recovery.mjs"
   },
   "overrides": {
     "rolldown": "1.2.1",

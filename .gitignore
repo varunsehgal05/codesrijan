@@ -64,6 +64,9 @@ server/*.tmp
 !tests/security-regression.mjs
 !tests/email-delivery.mjs
 !tests/apps-script-relay.mjs
+!tests/backup-recovery.mjs
+!server/lib/backupCrypto.mjs
+!server/restore_backup.mjs
 *.png
 !public/*.png
 !public/**/*.png
