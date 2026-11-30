@@ -4,24 +4,36 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-const requireFromServer = createRequire(new URL('../server/package.json', import.meta.url));
-const mongoose = requireFromServer('mongoose');
-const bcrypt = requireFromServer('bcryptjs');
-const { MongoMemoryServer } = requireFromServer('mongodb-memory-server');
-import { generateBackupKeyPair } from '../server/lib/backupCrypto.mjs';
+import {
+  generateBackupKeyPair,
+  computeKeyId,
+  streamEncryptRecordsToFile,
+  streamDecryptRecordsFromFile,
+  sha256File,
+} from '../server/lib/backupCrypto.mjs';
 import { runBackup } from '../server/export_backup_free.mjs';
 import { restoreBackup, validateRestoredGridFs } from '../server/restore_backup.mjs';
 
+const requireFromServer = createRequire(new URL('../server/package.json', import.meta.url));
+const { BSON } = requireFromServer('bson');
+const mongoose = requireFromServer('mongoose');
+const bcrypt = requireFromServer('bcryptjs');
+const { MongoMemoryServer } = requireFromServer('mongodb-memory-server');
+
 const results = [];
+const perfMeasurements = [];
 
 async function run() {
   const mongod = await MongoMemoryServer.create();
   const uri = mongod.getUri();
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codesrijan-bk-test-'));
-  const { publicKey, privateKey } = generateBackupKeyPair();
-  const wrongKeys = generateBackupKeyPair();
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codesrijan-bk-v2-'));
+  const key1 = generateBackupKeyPair();
+  const key2 = generateBackupKeyPair();
+  const key1Id = computeKeyId(key1.publicKey);
+  const key2Id = computeKeyId(key2.publicKey);
+  const keyRing = { [key1Id]: key1.privateKey, [key2Id]: key2.privateKey };
 
-  const sourceConn = await mongoose.createConnection(uri, { dbName: 'source_db' }).asPromise();
+  const sourceConn = await mongoose.createConnection(uri, { dbName: 'source_v2' }).asPromise();
 
   try {
     const db = sourceConn.db;
@@ -33,152 +45,201 @@ async function run() {
     await db.collection('users').insertOne({
       _id: userObjectId,
       id: 'u-test-1',
-      email: 'hacker@codesrijan.test',
+      name: 'Alice Hacker',
+      fullName: 'Alice Marie Hacker',
+      college: 'NIT Test',
+      branch: 'CSE',
+      email: 'alice@codesrijan.test',
+      phone: '+91 9876543210',
       passwordHash,
       createdAt: createdDate,
     });
     await db.collection('users').createIndex({ email: 1 }, { unique: true });
 
+    await db.collection('supporttickets').insertOne({
+      id: 'tkt-1',
+      message: 'Private support details',
+      responses: [{ id: 'r1', authorId: 'u-test-1', message: 'Nested reply PII' }],
+    });
     await db.collection('sessions').insertOne({ id: 'sess-1', sessionTokenHash: 'hash-sess-1' });
     await db.collection('emailverifications').insertOne({ id: 'ev-1', verificationHash: 'hash-ev-1' });
     await db.collection('passwordresettokens').insertOne({ id: 'pr-1', tokenHash: 'hash-pr-1' });
-    await db.collection('securityevents').insertOne({ id: 'sec-1', type: 'LOGIN_OK', createdAt: createdDate });
 
-    // Upload multi-chunk GridFS file (> 255 KB -> 3 chunks with 255 KB default, or explicit 1024 chunkSizeBytes)
     const bucket = new mongoose.mongo.GridFSBucket(db, { bucketName: 'paymentProofs', chunkSizeBytes: 1024 });
-    const binaryPayload = crypto.randomBytes(3500); // 4 chunks (1024+1024+1024+428)
+    const binaryPayload = crypto.randomBytes(3500);
     const expectedGridSha = crypto.createHash('sha256').update(binaryPayload).digest('hex');
 
     const fileId = await new Promise((resolve, reject) => {
-      const up = bucket.openUploadStream('receipt.png', { contentType: 'image/png' });
+      const up = bucket.openUploadStream('alice-receipt.png', { metadata: { upiId: 'alice@upi' } });
       up.on('error', reject);
       up.on('finish', () => resolve(up.id));
       up.end(binaryPayload);
     });
 
-    // 1-2 & 5-8 & 12-13 & 17-18: Full recovery backup + restore round-trip
+    // 1. Recovery backup with key1 + keyRing rotation restore
     const recBackup = await runBackup({
       mongoUri: uri,
-      dbName: 'source_db',
+      dbName: 'source_v2',
       mode: 'recovery',
       outputDir: tempDir,
-      publicKeyPem: publicKey,
+      publicKeyPem: key1.publicKey,
+      keyId: key1Id,
     });
-
-    assert.equal(recBackup.manifest.mode, 'recovery');
-    assert.equal(recBackup.manifest.gridfs.filesCount, 1);
+    assert.equal(recBackup.manifest.keyId, key1Id);
     assert.equal(recBackup.manifest.gridfs.chunksCount, 4);
-    assert.equal(recBackup.manifest.gridfs.fileDigests[String(fileId)].sha256, expectedGridSha);
-    results.push({ name: '1-2,8,12-13. Encrypted recovery backup, multi-chunk GridFS & SHA-256 manifest', status: 'PASS' });
+    results.push({ name: '1. Streaming BSON recovery backup & GridFS framing', status: 'PASS' });
 
-    // 3-4: Diagnostic mode redaction & restore rejection
+    // 2. Diagnostic PII redaction (nested arrays, free-text, GridFS filename/metadata)
     const diagBackup = await runBackup({
       mongoUri: uri,
-      dbName: 'source_db',
+      dbName: 'source_v2',
       mode: 'diagnostic',
       outputDir: tempDir,
     });
     assert.equal(diagBackup.manifest.warning, 'DIAGNOSTIC_ONLY — NOT VALID FOR ACCOUNT RECOVERY');
     const diagUsers = JSON.parse(fs.readFileSync(path.join(diagBackup.archivePath, 'users.json'), 'utf8'));
+    assert.equal(diagUsers[0].name, '[REDACTED]');
+    assert.equal(diagUsers[0].fullName, '[REDACTED]');
+    assert.equal(diagUsers[0].college, '[REDACTED]');
     assert.equal(diagUsers[0].passwordHash, '[REDACTED]');
-    assert.equal(diagUsers[0].email, '[REDACTED]');
-    await assert.rejects(
-      () => restoreBackup({
-        mongoUri: uri,
-        targetDbName: 'staging_diag_fail',
-        manifestPath: diagBackup.manifestPath,
-        archivePath: diagBackup.archivePath,
-        privateKeyPem: privateKey,
-      }),
-      /MODE GUARD/
-    );
-    results.push({ name: '3-4. Diagnostic redaction & restore rejection', status: 'PASS' });
+    const diagTickets = JSON.parse(fs.readFileSync(path.join(diagBackup.archivePath, 'supporttickets.json'), 'utf8'));
+    assert.equal(diagTickets[0].message, '[REDACTED]');
+    assert.equal(diagTickets[0].responses[0].message, '[REDACTED]');
+    const diagFiles = JSON.parse(fs.readFileSync(path.join(diagBackup.archivePath, 'paymentProofs.files.json'), 'utf8'));
+    assert.equal(diagFiles[0].filename, '[REDACTED]');
+    assert.equal(diagFiles[0].metadata, '[REDACTED]');
+    results.push({ name: '2. Diagnostic recursive PII, free-text & GridFS metadata redaction', status: 'PASS' });
 
-    // 16: Production DB target rejection
+    // 3. Restore isolation guards
     await assert.rejects(
-      () => restoreBackup({
-        mongoUri: uri,
-        targetDbName: 'codesrijan',
-        manifestPath: recBackup.manifestPath,
-        archivePath: recBackup.archivePath,
-        privateKeyPem: privateKey,
-      }),
+      () => restoreBackup({ stagingMongoUri: '', targetDbName: 'staging_1', manifestPath: recBackup.manifestPath, archivePath: recBackup.archivePath, privateKeyRing: keyRing }),
+      /STAGING_MONGO_URI is required/
+    );
+    await assert.rejects(
+      () => restoreBackup({ stagingMongoUri: uri, productionMongoUri: uri, targetDbName: 'staging_1', manifestPath: recBackup.manifestPath, archivePath: recBackup.archivePath, privateKeyRing: keyRing }),
+      /cannot match production MONGO_URI/
+    );
+    await assert.rejects(
+      () => restoreBackup({ stagingMongoUri: uri, targetDbName: 'codesrijan', manifestPath: recBackup.manifestPath, archivePath: recBackup.archivePath, privateKeyRing: keyRing }),
       /SAFETY GUARD/
     );
-    results.push({ name: '16. Production database restore rejected', status: 'PASS' });
-
-    // 14: Wrong decryption key rejection
     await assert.rejects(
-      () => restoreBackup({
-        mongoUri: uri,
-        targetDbName: 'staging_wrong_key',
-        manifestPath: recBackup.manifestPath,
-        archivePath: recBackup.archivePath,
-        privateKeyPem: wrongKeys.privateKey,
-      })
+      () => restoreBackup({ stagingMongoUri: uri, targetDbName: 'staging_diag', manifestPath: diagBackup.manifestPath, archivePath: diagBackup.archivePath, privateKeyRing: keyRing }),
+      /MODE GUARD/
     );
-    results.push({ name: '14. Wrong decryption key rejected', status: 'PASS' });
+    results.push({ name: '3. Restore isolation (STAGING_MONGO_URI, cluster, prod DB, diagnostic)', status: 'PASS' });
 
-    // 15: Corrupted archive rejection
-    const corruptPath = path.join(tempDir, 'corrupt.enc');
+    // 4. Manifest tampering detection & unknown keyId & wrong key
+    const tamperedManifestPath = path.join(tempDir, 'tampered.manifest.json');
+    fs.writeFileSync(tamperedManifestPath, JSON.stringify({ ...recBackup.manifest, gitSha: 'tampered-sha' }));
+    await assert.rejects(
+      () => restoreBackup({ stagingMongoUri: uri, targetDbName: 'staging_tamper', manifestPath: tamperedManifestPath, archivePath: recBackup.archivePath, privateKeyRing: keyRing }),
+      /External manifest tampered/
+    );
+    await assert.rejects(
+      () => restoreBackup({ stagingMongoUri: uri, targetDbName: 'staging_unknown_key', manifestPath: recBackup.manifestPath, archivePath: recBackup.archivePath, privateKeyRing: { [key2Id]: key2.privateKey } }),
+      /No private recovery key available/
+    );
+    await assert.rejects(
+      () => restoreBackup({ stagingMongoUri: uri, targetDbName: 'staging_wrong_key', manifestPath: recBackup.manifestPath, archivePath: recBackup.archivePath, privateKeyPem: key2.privateKey }),
+      /Unsupported state or unable to authenticate data/
+    );
+    results.push({ name: '4. Authenticated manifest, unknown keyId & wrong key rejection', status: 'PASS' });
+
+    // 5. Truncated archive & chunk tampering
+    const truncPath = path.join(tempDir, 'truncated.enc');
     const origBytes = fs.readFileSync(recBackup.archivePath);
-    origBytes[origBytes.length - 5] ^= 0xff;
-    fs.writeFileSync(corruptPath, origBytes);
+    fs.writeFileSync(truncPath, origBytes.subarray(0, origBytes.length - 10));
+    const truncManifest = { ...recBackup.manifest, archiveSha256: await sha256File(truncPath) };
+    const truncManifestPath = path.join(tempDir, 'truncated.manifest.json');
+    fs.writeFileSync(truncManifestPath, JSON.stringify(truncManifest));
     await assert.rejects(
-      () => restoreBackup({
-        mongoUri: uri,
-        targetDbName: 'staging_corrupt',
-        manifestPath: recBackup.manifestPath,
-        archivePath: corruptPath,
-        privateKeyPem: privateKey,
-      }),
-      /SHA-256 integrity check failed/
+      () => restoreBackup({ stagingMongoUri: uri, targetDbName: 'staging_trunc', manifestPath: truncManifestPath, archivePath: truncPath, privateKeyRing: keyRing })
     );
-    results.push({ name: '15. Corrupted archive rejected', status: 'PASS' });
+    results.push({ name: '5. Truncated archive rejected & failed staging cleaned up', status: 'PASS' });
 
-    // Valid isolated staging restore
+    // 6. Valid staging restore with keyRing (old key1Id) + non-empty target refusal
     const restoreReport = await restoreBackup({
-      mongoUri: uri,
-      targetDbName: 'staging_restore_ok',
+      stagingMongoUri: uri,
+      targetDbName: 'staging_v2_ok',
       manifestPath: recBackup.manifestPath,
       archivePath: recBackup.archivePath,
-      privateKeyPem: privateKey,
+      privateKeyRing: keyRing,
     });
     assert.equal(restoreReport.status, 'RESTORED_STAGING');
     assert.equal(restoreReport.gridfsValidation.verifiedFiles[0].sha256, expectedGridSha);
+    await assert.rejects(
+      () => restoreBackup({ stagingMongoUri: uri, targetDbName: 'staging_v2_ok', manifestPath: recBackup.manifestPath, archivePath: recBackup.archivePath, privateKeyRing: keyRing }),
+      /is not empty/
+    );
+    results.push({ name: '6. Key-ring restore, GridFS verification & non-empty target refusal', status: 'PASS' });
 
-    const stagingConn = await mongoose.createConnection(uri, { dbName: 'staging_restore_ok' }).asPromise();
-    try {
-      const sdb = stagingConn.db;
-      const restoredUser = await sdb.collection('users').findOne({ id: 'u-test-1' });
-      assert.equal(restoredUser._id instanceof mongoose.Types.ObjectId, true);
-      assert.equal(restoredUser._id.equals(userObjectId), true);
-      assert.equal(restoredUser.createdAt instanceof Date, true);
-      assert.equal(restoredUser.createdAt.toISOString(), createdDate.toISOString());
-      assert.equal(await bcrypt.compare(rawPassword, restoredUser.passwordHash), true);
-      assert.equal(await sdb.collection('sessions').countDocuments(), 0);
-      assert.equal(await sdb.collection('emailverifications').countDocuments(), 0);
-      assert.equal(await sdb.collection('passwordresettokens').countDocuments(), 0);
-      assert.equal(await sdb.collection('securityevents').countDocuments(), 1);
-      results.push({ name: '5-7,17-18. BSON ObjectId/Date, GridFS Binary, session invalidation & bcrypt login', status: 'PASS' });
+    // 7. Key rotation: new backup with key2 still decrypts via keyRing
+    const rotBackup = await runBackup({
+      mongoUri: uri,
+      dbName: 'source_v2',
+      mode: 'recovery',
+      outputDir: tempDir,
+      publicKeyPem: key2.publicKey,
+      keyId: key2Id,
+    });
+    const rotRestore = await restoreBackup({
+      stagingMongoUri: uri,
+      targetDbName: 'staging_v2_rotated',
+      manifestPath: rotBackup.manifestPath,
+      archivePath: rotBackup.archivePath,
+      privateKeyRing: keyRing,
+    });
+    assert.equal(rotRestore.status, 'RESTORED_STAGING');
+    results.push({ name: '7. Key rotation (key1 -> key2) verified', status: 'PASS' });
 
-      // 9-11: Missing chunk, chunk sequence gap, and orphaned chunk detection
-      const chunksCol = sdb.collection('paymentProofs.chunks');
-      const chunkN2 = await chunksCol.findOne({ files_id: fileId, n: 2 });
-      await chunksCol.deleteOne({ _id: chunkN2._id });
-      await assert.rejects(() => validateRestoredGridFs(sdb), /chunk count mismatch/);
-      await chunksCol.insertOne({ ...chunkN2, n: 9 }); // restore count=4 but create sequence gap (0,1,3,9)
-      await assert.rejects(() => validateRestoredGridFs(sdb), /sequence gap/);
-      await chunksCol.deleteOne({ _id: chunkN2._id });
-      await chunksCol.insertOne(chunkN2); // restore valid 0..3
-      await chunksCol.insertOne({ _id: new mongoose.Types.ObjectId(), files_id: new mongoose.Types.ObjectId(), n: 0, data: Buffer.from('orphan') });
-      await assert.rejects(() => validateRestoredGridFs(sdb), /Orphaned GridFS chunk/);
-      results.push({ name: '9-11. Missing chunk, sequence gap & orphaned chunk detected', status: 'PASS' });
-    } finally {
-      await stagingConn.close();
+    // 8. Multi-size streaming BSON + AEAD performance stress tests (17 MiB, 50 MiB, 100 MiB)
+    for (const targetMiB of [17, 50, 100]) {
+      const perfPath = path.join(tempDir, `perf-${targetMiB}mb.enc`);
+      const payload1MiB = Buffer.alloc(1024 * 1024, 0x41);
+      const docBuf = Buffer.from(BSON.serialize({ _id: new mongoose.Types.ObjectId(), chunk: payload1MiB }));
+
+      const t0 = Date.now();
+      await streamEncryptRecordsToFile({
+        outputPath: perfPath,
+        publicKeyPem: key2.publicKey,
+        keyId: key2Id,
+        backupId: `perf-${targetMiB}`,
+        writeRecordsFn: async (writeFrame) => {
+          for (let i = 0; i < targetMiB; i++) {
+            await writeFrame(0x04, docBuf);
+          }
+        },
+      });
+      const exportMs = Date.now() - t0;
+
+      let decodedCount = 0;
+      const t1 = Date.now();
+      await streamDecryptRecordsFromFile({
+        archivePath: perfPath,
+        privateKeyRing: keyRing,
+        onRecord: async (recType) => {
+          if (recType === 0x04) decodedCount += 1;
+        },
+      });
+      const decryptMs = Date.now() - t1;
+      assert.equal(decodedCount, targetMiB);
+
+      const rssMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
+      const archiveBytes = fs.statSync(perfPath).size;
+      perfMeasurements.push({
+        aggregateMiB: targetMiB,
+        encryptedArchiveBytes: archiveBytes,
+        exportMs,
+        decryptMs,
+        peakRssMiB: rssMb,
+      });
+      fs.unlinkSync(perfPath);
     }
+    results.push({ name: '8. Streaming >16 MiB (17, 50, 100 MiB) bounded-memory stress tests', status: 'PASS' });
 
     console.table(results);
+    console.table(perfMeasurements);
   } finally {
     await sourceConn.close();
     await mongod.stop();

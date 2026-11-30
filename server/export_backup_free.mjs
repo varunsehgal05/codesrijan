@@ -1,22 +1,30 @@
 import mongoose from 'mongoose';
 import fs from 'node:fs';
 import path from 'node:path';
-import zlib from 'node:zlib';
 import crypto from 'node:crypto';
 import { execSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import { BSON } from 'bson';
-import { encryptBackupBuffer, sha256Hex } from './lib/backupCrypto.mjs';
+import { computeKeyId, sha256File, streamEncryptRecordsToFile } from './lib/backupCrypto.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 dotenv.config({ path: path.join(__dirname, '.env') });
 
+export const REC_HEADER = 0x01;
+export const REC_COLLECTION = 0x02;
+export const REC_INDEX = 0x03;
+export const REC_DOC = 0x04;
+export const REC_MANIFEST = 0x05;
+
+const MAX_SINGLE_BSON_BYTES = 16 * 1024 * 1024;
 const EPHEMERAL_AUTH_COLLECTIONS = new Set(['sessions', 'emailverifications', 'passwordresettokens']);
 const DIAGNOSTIC_REDACT_KEYS = new Set([
     'passwordHash', 'tokenHash', 'sessionTokenHash', 'verificationHash',
-    'email', 'coordinatorEmail', 'coordinatorPhone', 'phone', 'upiId', 'transactionReference'
+    'email', 'coordinatorEmail', 'coordinatorPhone', 'phone', 'upiId', 'transactionReference',
+    'name', 'fullName', 'coordinatorName', 'payeeName', 'college', 'branch',
+    'message', 'content', 'filename', 'metadata'
 ]);
 
 function getGitSha() {
@@ -29,25 +37,23 @@ function getGitSha() {
     }
 }
 
-function sanitizeDiagnosticDoc(doc) {
-    const copy = {};
-    for (const [key, val] of Object.entries(doc)) {
-        if (DIAGNOSTIC_REDACT_KEYS.has(key)) {
-            copy[key] = '[REDACTED]';
-        } else if (Array.isArray(val)) {
-            copy[key] = val.map((item) => (item && typeof item === 'object' && !(item instanceof Date) ? sanitizeDiagnosticDoc(item) : item));
-        } else if (val && typeof val === 'object' && val.constructor === Object) {
-            copy[key] = sanitizeDiagnosticDoc(val);
-        } else {
-            copy[key] = val;
-        }
+export function sanitizeDiagnosticValue(val, keyName = '') {
+    if (keyName && DIAGNOSTIC_REDACT_KEYS.has(keyName)) {
+        return '[REDACTED]';
     }
-    return copy;
+    if (Array.isArray(val)) {
+        return val.map((item) => sanitizeDiagnosticValue(item));
+    }
+    if (val && typeof val === 'object' && !(val instanceof Date) && !Buffer.isBuffer(val) && val.constructor === Object) {
+        const out = {};
+        for (const [k, v] of Object.entries(val)) {
+            out[k] = sanitizeDiagnosticValue(v, k);
+        }
+        return out;
+    }
+    return val;
 }
 
-/**
- * Computes SHA-256 digests for each file in paymentProofs.files from its chunks.
- */
 async function computeGridFsDigests(db) {
     const filesCol = db.collection('paymentProofs.files');
     const chunksCol = db.collection('paymentProofs.chunks');
@@ -80,14 +86,15 @@ async function computeGridFsDigests(db) {
 }
 
 /**
- * Runs a dual-mode BSON-safe backup (`recovery` or `diagnostic`).
+ * Runs a dual-mode streaming BSON backup (`recovery` or `diagnostic`).
  */
 export async function runBackup({
     mongoUri = process.env.MONGO_URI,
     dbName = process.env.MONGO_DB_NAME || 'codesrijan',
     mode = 'diagnostic',
     outputDir = path.join(__dirname, '../backups'),
-    publicKeyPem = process.env.BACKUP_PUBLIC_KEY
+    publicKeyPem = process.env.BACKUP_PUBLIC_KEY,
+    keyId = process.env.BACKUP_KEY_ID
 } = {}) {
     if (!['recovery', 'diagnostic'].includes(mode)) {
         throw new Error(`Invalid backup mode "${mode}". Must be "recovery" or "diagnostic".`);
@@ -113,31 +120,33 @@ export async function runBackup({
         const rawCollections = await db.listCollections().toArray();
         const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
         const backupId = `codesrijan-${mode}-${timestamp}`;
-
-        const manifest = {
-            backupId,
-            createdAt: new Date().toISOString(),
-            databaseName: db.databaseName,
-            mode,
-            warning: mode === 'diagnostic' ? 'DIAGNOSTIC_ONLY — NOT VALID FOR ACCOUNT RECOVERY' : undefined,
-            archiveFormat: mode === 'recovery' ? 'bson' : 'json',
-            compressionFormat: mode === 'recovery' ? 'gzip' : 'none',
-            encryptionFormat: mode === 'recovery' ? 'x25519-hkdf-sha256-aes-256-gcm' : 'none',
-            gitSha: getGitSha(),
-            collections: [],
-            gridfs: null,
-            archiveSha256: null,
-            verificationStatus: 'verified'
-        };
+        const createdAt = new Date().toISOString();
+        const gitSha = getGitSha();
 
         if (mode === 'diagnostic') {
             const diagDir = path.join(outputDir, backupId);
             fs.mkdirSync(diagDir, { recursive: true, mode: 0o700 });
+            const manifest = {
+                backupId,
+                createdAt,
+                databaseName: db.databaseName,
+                mode: 'diagnostic',
+                warning: 'DIAGNOSTIC_ONLY — NOT VALID FOR ACCOUNT RECOVERY',
+                archiveFormat: 'json',
+                compressionFormat: 'none',
+                encryptionFormat: 'none',
+                gitSha,
+                collections: [],
+                gridfs: null,
+                archiveSha256: null,
+                verificationStatus: 'verified'
+            };
+
             for (const col of rawCollections) {
                 const name = col.name;
                 if (name.startsWith('system.') || name.endsWith('.chunks')) continue;
                 const docs = await db.collection(name).find({}).toArray();
-                const sanitized = docs.map(sanitizeDiagnosticDoc);
+                const sanitized = docs.map((d) => sanitizeDiagnosticValue(d));
                 const outFile = path.join(diagDir, `${name}.json`);
                 fs.writeFileSync(outFile, JSON.stringify(sanitized, null, 2), { encoding: 'utf8', mode: 0o600 });
                 manifest.collections.push({ name, count: docs.length });
@@ -147,37 +156,75 @@ export async function runBackup({
             return { manifest, manifestPath, archivePath: diagDir };
         }
 
-        // Mode A: Full Encrypted BSON Recovery Backup
+        // Mode A: Streaming Per-Document BSON + Chunked AEAD Encryption
+        const resolvedKeyId = keyId || computeKeyId(publicKeyPem);
         const gridfsMeta = await computeGridFsDigests(db);
-        manifest.gridfs = { bucket: 'paymentProofs', ...gridfsMeta };
+        const archivePath = path.join(outputDir, `${backupId}.recovery.bson.gz.enc`);
 
-        const archivePayload = {
+        const manifest = {
             backupId,
+            keyId: resolvedKeyId,
+            archiveVersion: 2,
+            createdAt,
             databaseName: db.databaseName,
-            createdAt: manifest.createdAt,
-            collections: {}
+            mode: 'recovery',
+            archiveFormat: 'bson-stream-v2',
+            compressionFormat: 'gzip',
+            encryptionFormat: 'x25519-hkdf-sha256-aes-256-gcm',
+            gitSha,
+            collections: [],
+            gridfs: { bucket: 'paymentProofs', ...gridfsMeta },
+            finalChunkIndex: 0,
+            archiveSha256: null,
+            verificationStatus: 'verified'
         };
 
-        for (const col of rawCollections) {
-            const name = col.name;
-            if (name.startsWith('system.') || EPHEMERAL_AUTH_COLLECTIONS.has(name)) {
-                continue;
+        const streamResult = await streamEncryptRecordsToFile({
+            outputPath: archivePath,
+            publicKeyPem,
+            keyId: resolvedKeyId,
+            backupId,
+            writeRecordsFn: async (writeFrame) => {
+                await writeFrame(
+                    REC_HEADER,
+                    Buffer.from(BSON.serialize({ version: 2, backupId, keyId: resolvedKeyId, databaseName: db.databaseName, createdAt, gitSha }))
+                );
+
+                for (const colInfo of rawCollections) {
+                    const name = colInfo.name;
+                    if (name.startsWith('system.') || EPHEMERAL_AUTH_COLLECTIONS.has(name)) continue;
+
+                    const col = db.collection(name);
+                    const indexes = await col.indexes();
+                    await writeFrame(REC_COLLECTION, Buffer.from(BSON.serialize({ name })));
+
+                    for (const idx of indexes) {
+                        if (idx.name === '_id_') continue;
+                        await writeFrame(REC_INDEX, Buffer.from(BSON.serialize({ collection: name, index: idx })));
+                    }
+
+                    let docCount = 0;
+                    const cursor = col.find({});
+                    for await (const doc of cursor) {
+                        const docBson = Buffer.from(BSON.serialize(doc));
+                        if (docBson.length > MAX_SINGLE_BSON_BYTES) {
+                            throw new Error(`Document in ${name} exceeds 16 MiB BSON limit (${docBson.length} bytes).`);
+                        }
+                        await writeFrame(REC_DOC, docBson);
+                        docCount += 1;
+                    }
+
+                    manifest.collections.push({ name, count: docCount, indexCount: indexes.length });
+                }
+
+                // Authenticated final manifest record inside the encrypted stream
+                await writeFrame(REC_MANIFEST, Buffer.from(BSON.serialize(manifest)));
             }
-            const docs = await db.collection(name).find({}).toArray();
-            const indexes = await db.collection(name).indexes();
-            archivePayload.collections[name] = { docs, indexes };
-            manifest.collections.push({ name, count: docs.length, indexCount: indexes.length });
-        }
+        });
 
-        // Serialize to BSON, compress with gzip, and encrypt in memory (never write plaintext recovery archive to disk)
-        const bsonBuffer = Buffer.from(BSON.serialize(archivePayload));
-        const gzippedBuffer = zlib.gzipSync(bsonBuffer, { level: 9 });
-        const encryptedBuffer = encryptBackupBuffer(gzippedBuffer, publicKeyPem);
+        manifest.finalChunkIndex = streamResult.finalChunkIndex;
+        manifest.archiveSha256 = await sha256File(archivePath);
 
-        const archivePath = path.join(outputDir, `${backupId}.recovery.bson.gz.enc`);
-        fs.writeFileSync(archivePath, encryptedBuffer, { mode: 0o600 });
-
-        manifest.archiveSha256 = sha256Hex(encryptedBuffer);
         const manifestPath = path.join(outputDir, `${backupId}.manifest.json`);
         fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), { encoding: 'utf8', mode: 0o600 });
 
