@@ -13,13 +13,79 @@ const __dirname = path.dirname(__filename);
 const PROTECTED_PRODUCTION_DBS = new Set(['codesrijan', 'production', 'prod']);
 const EPHEMERAL_AUTH_COLLECTIONS = ['sessions', 'emailverifications', 'passwordresettokens'];
 
-function extractMongoHost(uri) {
-    try {
-        const normalized = uri.replace(/^mongodb\+srv:\/\//, 'https://').replace(/^mongodb:\/\//, 'http://');
-        return new URL(normalized).hostname.toLowerCase();
-    } catch {
-        return '';
+function extractMongoHosts(uri) {
+    if (!uri || typeof uri !== 'string') return [];
+    const trimmed = uri.trim();
+    const schemeMatch = trimmed.match(/^mongodb(?:\+srv)?:\/\/(.+)$/i);
+    if (!schemeMatch) return [];
+    let authority = schemeMatch[1].split('/')[0].split('?')[0];
+    const atIdx = authority.lastIndexOf('@');
+    if (atIdx !== -1) {
+        authority = authority.slice(atIdx + 1);
     }
+    return authority
+        .split(',')
+        .map((entry) => entry.trim().toLowerCase())
+        .filter(Boolean)
+        .map((entry) => {
+            if (entry.startsWith('[')) {
+                const endBracket = entry.indexOf(']');
+                return endBracket !== -1 ? entry.slice(1, endBracket) : '';
+            }
+            return entry.split(':')[0];
+        })
+        .filter(Boolean);
+}
+
+const SAFE_COLLECTION_OPTIONS = new Set([
+    'validator', 'validationLevel', 'validationAction', 'collation',
+    'capped', 'size', 'max', 'timeseries', 'expireAfterSeconds',
+    'indexOptionDefaults', 'storageEngine', 'changeStreamPreAndPostImages'
+]);
+
+function pickSafeCollectionOptions(options) {
+    if (!options || typeof options !== 'object') return {};
+    const out = {};
+    for (const [k, v] of Object.entries(options)) {
+        if (SAFE_COLLECTION_OPTIONS.has(k) && v !== undefined) {
+            out[k] = v;
+        }
+    }
+    return out;
+}
+
+function canonicalizeValue(val) {
+    if (Array.isArray(val)) return val.map(canonicalizeValue);
+    if (val && typeof val === 'object' && !(val instanceof Date) && !Buffer.isBuffer(val) && !val._bsontype) {
+        const sorted = {};
+        for (const k of Object.keys(val).sort()) {
+            if (val[k] !== undefined) {
+                sorted[k] = canonicalizeValue(val[k]);
+            }
+        }
+        return sorted;
+    }
+    return val;
+}
+
+function normalizeIndexSpec(idx) {
+    if (!idx || typeof idx !== 'object') return null;
+    const IGNORED_META = new Set(['v', 'ns', 'name', 'background']);
+    const norm = {};
+    for (const [k, v] of Object.entries(idx)) {
+        if (IGNORED_META.has(k) || v === undefined) continue;
+        if (k === 'unique' || k === 'sparse' || k === 'hidden') {
+            if (v) norm[k] = true;
+            continue;
+        }
+        if (k === 'collation' && v && typeof v === 'object') {
+            const { version: _colVer, ...colRest } = v;
+            norm[k] = canonicalizeValue(colRest);
+            continue;
+        }
+        norm[k] = canonicalizeValue(v);
+    }
+    return canonicalizeValue(norm);
 }
 
 export async function validateRestoredGridFs(db, expectedFileDigests = {}) {
@@ -122,17 +188,22 @@ export async function restoreBackup({
         throw new Error(`SAFETY GUARD: Refusing to restore into protected production database "${targetDbName}".`);
     }
 
-    const stagingHost = extractMongoHost(stagingMongoUri);
+    const stagingHosts = extractMongoHosts(stagingMongoUri);
+    if (stagingHosts.length === 0) {
+        throw new Error('SAFETY GUARD: Invalid STAGING_MONGO_URI (unable to extract target host).');
+    }
     if (productionMongoUri) {
-        const prodHost = extractMongoHost(productionMongoUri);
-        if (prodHost && stagingHost && prodHost === stagingHost) {
-            throw new Error(`SAFETY GUARD: Refusing to restore onto production cluster host "${stagingHost}".`);
+        const prodHosts = new Set(extractMongoHosts(productionMongoUri));
+        const overlap = stagingHosts.find((h) => prodHosts.has(h));
+        if (overlap) {
+            throw new Error(`SAFETY GUARD: Refusing to restore onto production cluster host "${overlap}".`);
         }
     }
     if (stagingClusterAllowlist) {
-        const allowedHosts = stagingClusterAllowlist.split(',').map((h) => h.trim().toLowerCase()).filter(Boolean);
-        if (!allowedHosts.includes(stagingHost)) {
-            throw new Error(`SAFETY GUARD: Staging host "${stagingHost}" is not in STAGING_CLUSTER_ALLOWLIST.`);
+        const allowedHosts = new Set(stagingClusterAllowlist.split(',').map((h) => h.trim().toLowerCase()).filter(Boolean));
+        const disallowed = stagingHosts.find((h) => !allowedHosts.has(h));
+        if (disallowed) {
+            throw new Error(`SAFETY GUARD: Staging host "${disallowed}" is not in STAGING_CLUSTER_ALLOWLIST.`);
         }
     }
 
@@ -185,13 +256,7 @@ export async function restoreBackup({
 
         const areIndexesEquivalent = (actual, expected) => {
             if (!actual || !expected) return false;
-            if (JSON.stringify(actual.key) !== JSON.stringify(expected.key)) return false;
-            if (Boolean(actual.unique) !== Boolean(expected.unique)) return false;
-            if ((actual.expireAfterSeconds ?? null) !== (expected.expireAfterSeconds ?? null)) return false;
-            if (Boolean(actual.sparse) !== Boolean(expected.sparse)) return false;
-            if ((actual.collation?.locale ?? null) !== (expected.collation?.locale ?? null)) return false;
-            if ((actual.collation?.strength ?? null) !== (expected.collation?.strength ?? null)) return false;
-            return true;
+            return JSON.stringify(normalizeIndexSpec(actual)) === JSON.stringify(normalizeIndexSpec(expected));
         };
 
         const flushBatch = async () => {
@@ -218,9 +283,10 @@ export async function restoreBackup({
                     await flushBatch();
                     currentCollection = decoded.name;
                     restoredCounts[currentCollection] = 0;
-                    if (decoded.options && typeof decoded.options === 'object' && Object.keys(decoded.options).length > 0) {
+                    const safeColOpts = pickSafeCollectionOptions(decoded.options);
+                    if (Object.keys(safeColOpts).length > 0) {
                         try {
-                            await db.createCollection(decoded.name, decoded.options);
+                            await db.createCollection(decoded.name, safeColOpts);
                         } catch (colErr) {
                             if (colErr?.code !== 48 && !/already exists/i.test(colErr?.message || '')) {
                                 throw colErr;

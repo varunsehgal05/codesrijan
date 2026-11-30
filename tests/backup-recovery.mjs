@@ -349,6 +349,112 @@ async function run() {
     assert.equal(piiDiag.manifest.warning, 'DIAGNOSTIC_ONLY — NOT VALID FOR ACCOUNT RECOVERY');
     results.push({ name: '12. Diagnostic redaction of nested notes, comments, inline emails & phones', status: 'PASS' });
 
+    // 13. Multi-host seedlist isolation, invalid URI fail-closed & approved non-prod allowlist
+    await assert.rejects(
+      () =>
+        restoreBackup({
+          stagingMongoUri: 'mongodb://prod-b:27017,other-host:27017/?replicaSet=rs0',
+          productionMongoUri: 'mongodb://prod-a:27017,prod-b:27017/?replicaSet=rs0',
+          targetDbName: 'stg_multihost_block',
+          manifestPath: recBackup.manifestPath,
+          archivePath: recBackup.archivePath,
+          privateKeyRing: keyRing,
+        }),
+      /production cluster host/
+    );
+    await assert.rejects(
+      () =>
+        restoreBackup({
+          stagingMongoUri: 'not-a-mongo-uri',
+          targetDbName: 'stg_bad_uri',
+          manifestPath: recBackup.manifestPath,
+          archivePath: recBackup.archivePath,
+          privateKeyRing: keyRing,
+        }),
+      /Invalid STAGING_MONGO_URI/
+    );
+    const approvedAllowlistReport = await restoreBackup({
+      stagingMongoUri: uri,
+      productionMongoUri: 'mongodb://prod.example.invalid:27017',
+      stagingClusterAllowlist: new URL(uri.replace(/^mongodb:\/\//, 'http://')).hostname,
+      targetDbName: 'stg_approved_allowlist',
+      manifestPath: recBackup.manifestPath,
+      archivePath: recBackup.archivePath,
+      privateKeyRing: keyRing,
+    });
+    assert.equal(approvedAllowlistReport.status, 'RESTORED_STAGING');
+    results.push({ name: '13. Multi-host seedlist isolation, invalid URI fail-closed & approved allowlist', status: 'PASS' });
+
+    // 14. Semantic index options (partialFilterExpression, hidden, full collation) & capped collection
+    const advConn = await mongoose.createConnection(uri, { dbName: 'adv_src_18' }).asPromise();
+    await advConn.db.createCollection('capped_events', { capped: true, size: 65536, max: 100 });
+    await advConn.db.collection('capped_events').insertOne({ kind: 'audit', active: true, label: 'Alpha' });
+    await advConn.db.collection('capped_events').createIndex(
+      { label: 1 },
+      {
+        name: 'partial_hidden_collation',
+        partialFilterExpression: { active: true },
+        hidden: true,
+        collation: { locale: 'en', strength: 2, caseLevel: true, numericOrdering: true },
+      }
+    );
+    await advConn.close();
+    const advBackup = await runBackup({ mongoUri: uri, dbName: 'adv_src_18', mode: 'recovery', outputDir: tempDir, publicKeyPem: key2.publicKey, keyId: key2Id });
+    await restoreBackup({ stagingMongoUri: uri, targetDbName: 'adv_stg_18', manifestPath: advBackup.manifestPath, archivePath: advBackup.archivePath, privateKeyRing: keyRing });
+    const advStgConn = await mongoose.createConnection(uri, { dbName: 'adv_stg_18' }).asPromise();
+    const advColInfo = (await advStgConn.db.listCollections({ name: 'capped_events' }).toArray())[0];
+    assert.equal(advColInfo?.options?.capped, true);
+    const advIdx = (await advStgConn.db.collection('capped_events').indexes()).find((i) => i.name === 'partial_hidden_collation');
+    assert.deepEqual(advIdx?.partialFilterExpression, { active: true });
+    assert.equal(advIdx?.hidden, true);
+    assert.equal(advIdx?.collation?.numericOrdering, true);
+    await advStgConn.close();
+    results.push({ name: '14. Capped collection & partial/hidden/full-collation index fidelity', status: 'PASS' });
+
+    // 15. Cryptographic & archive boundary tests (max header fields, 1-byte over, unsupported version, oversized ctLen)
+    const maxKeyId = 'k'.repeat(256);
+    const maxBackupId = 'b'.repeat(256);
+    const maxHdrPath = path.join(tempDir, 'max-hdr.enc');
+    await streamEncryptRecordsToFile({
+      outputPath: maxHdrPath,
+      publicKeyPem: key2.publicKey,
+      keyId: maxKeyId,
+      backupId: maxBackupId,
+      writeRecordsFn: async (w) => w(0x04, Buffer.from(BSON.serialize({ ok: true }))),
+    });
+    const maxHdrDec = await streamDecryptRecordsFromFile({
+      archivePath: maxHdrPath,
+      privateKeyRing: { [maxKeyId]: key2.privateKey },
+      onRecord: async () => {},
+    });
+    assert.equal(maxHdrDec.keyId, maxKeyId);
+    await assert.rejects(
+      () =>
+        streamEncryptRecordsToFile({
+          outputPath: path.join(tempDir, 'over-backupid.enc'),
+          publicKeyPem: key2.publicKey,
+          keyId: maxKeyId,
+          backupId: 'b'.repeat(257),
+          writeRecordsFn: async () => {},
+        }),
+      /Invalid envelope backupId length/
+    );
+    const badVerBytes = Buffer.from(origBytes);
+    badVerBytes[8] = 3;
+    fs.writeFileSync(path.join(tempDir, 'bad-ver.enc'), badVerBytes);
+    await assert.rejects(
+      () => streamDecryptRecordsFromFile({ archivePath: path.join(tempDir, 'bad-ver.enc'), privateKeyRing: keyRing, onRecord: async () => {} }),
+      /Unsupported backup archive version/
+    );
+    const badCtLenBytes = Buffer.from(origBytes);
+    badCtLenBytes.writeUInt32BE(65537, headerLen + 5);
+    fs.writeFileSync(path.join(tempDir, 'bad-ctlen.enc'), badCtLenBytes);
+    await assert.rejects(
+      () => streamDecryptRecordsFromFile({ archivePath: path.join(tempDir, 'bad-ctlen.enc'), privateKeyRing: keyRing, onRecord: async () => {} }),
+      /Truncated or oversized encrypted chunk payload/
+    );
+    results.push({ name: '15. Archive boundaries (256B max header, 257B reject, version, ctLen>64KiB)', status: 'PASS' });
+
     console.table(results);
     console.table(perfMeasurements);
   } finally {
