@@ -1421,7 +1421,7 @@ app.get('/api/hackathons/featured', async (_req, res) => {
     const featured = candidates.find((event) => ['upcoming', 'in_progress'].includes(hackathonLifecycleState(event, now)) && hackathonRegistrationState(event, now) === 'open')
         || candidates.find((event) => hackathonLifecycleState(event, now) === 'upcoming' && hackathonRegistrationState(event, now) === 'not_started')
         || candidates[candidates.length - 1];
-    if (!featured) return res.status(404).json({ message: "No upcoming public hackathon is currently available." });
+    if (!featured) return res.status(204).send();
     res.json(toPublicHackathon(featured, now));
 });
 

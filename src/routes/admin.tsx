@@ -51,7 +51,7 @@ function AdminLayout() {
     if (!isLoaded) {
         const activeMeta = ADMIN_LINKS.find(
         (link) => activeRoute === link.path || (link.path !== '/admin' && activeRoute.startsWith(link.path))
-    ) || ADMIN_LINKS[0];
+    ) ?? { label: "Dashboard", path: "/admin", icon: "dashboard", summary: "Overview of live hackathons, pending approvals, user counts, and quick admin shortcuts." };
 
     return (
             <div className="min-h-screen bg-stark-black flex flex-col items-center justify-center p-8">
@@ -67,7 +67,7 @@ function AdminLayout() {
 
     const activeMeta = ADMIN_LINKS.find(
         (link) => activeRoute === link.path || (link.path !== '/admin' && activeRoute.startsWith(link.path))
-    ) || ADMIN_LINKS[0];
+    ) ?? { label: "Dashboard", path: "/admin", icon: "dashboard", summary: "Overview of live hackathons, pending approvals, user counts, and quick admin shortcuts." };
 
     return (
         <div className="min-h-[calc(100vh-65px)] bg-background text-on-background flex flex-col md:flex-row font-body-md overflow-x-hidden">
@@ -94,7 +94,7 @@ function AdminLayout() {
                         const isActive = activeRoute === link.path || (link.path !== '/admin' && activeRoute.startsWith(link.path));
                         const activeMeta = ADMIN_LINKS.find(
         (link) => activeRoute === link.path || (link.path !== '/admin' && activeRoute.startsWith(link.path))
-    ) || ADMIN_LINKS[0];
+    ) ?? { label: "Dashboard", path: "/admin", icon: "dashboard", summary: "Overview of live hackathons, pending approvals, user counts, and quick admin shortcuts." };
 
     return (
                             <Link key={link.path} to={link.path} onClick={() => setMobileMenuOpen(false)} className={`flex items-center gap-3 px-4 py-3 font-label-md transition-all brutal-border ${isActive ? 'bg-electric-blue text-pure-white translate-x-2 brutal-shadow' : 'bg-stark-black text-pure-white hover:bg-electric-blue/20 hover:translate-x-1'}`}>

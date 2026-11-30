@@ -166,7 +166,9 @@ function Page14() {
     const resolveEvent = async () => {
       try {
         const res = await getWithColdStartRetry<any>(`${BASE}/hackathons/featured`, controller.signal);
-        if (res.data) return res.data;
+        if (res.status !== 204 && res.data && typeof res.data === 'object' && res.data.id) {
+          return res.data;
+        }
       } catch (error: any) {
         if (controller.signal.aborted) throw error;
         if (error?.response?.status !== 404) throw error;

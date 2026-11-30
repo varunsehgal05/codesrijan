@@ -34,10 +34,20 @@ export function RoleAssignments({ kind }: { kind: "mentor" | "judge" }) {
       const r = await axios.get(endpoint, { headers: headers() });
       setRows(Array.isArray(r.data) ? r.data : []);
       setError("");
-    } catch {
-      // Graceful fallback to avoid breaking UI when assignments collection is empty
+    } catch (err) {
       setRows([]);
-      setError("");
+      if (axios.isAxiosError(err)) {
+        const status = err.response?.status;
+        if (status === 401 || status === 403) {
+          setError("Unauthorized: please sign in with an Admin account to view assignments.");
+        } else if (!err.response) {
+          setError("Network error: unable to reach the backend API. Click Refresh to retry.");
+        } else {
+          setError(err.response.data?.message || `Server error (HTTP ${status}) loading assignments.`);
+        }
+      } else {
+        setError("Unexpected error loading assignments.");
+      }
     } finally {
       setLoading(false);
     }
@@ -169,11 +179,13 @@ export function RoleAssignments({ kind }: { kind: "mentor" | "judge" }) {
       ) : (
         <>
           <form onSubmit={assign} className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end bg-surface-container p-4 border-2 border-stark-black">
-            <label className="md:col-span-3 space-y-1 block">
+            <label htmlFor={`${kind}-assign-staff`} className="md:col-span-3 space-y-1 block">
               <span className="text-[11px] font-black uppercase text-stark-black block">
                 1. {isMentor ? "Select Mentor" : "Select Judge"}
               </span>
               <select
+                id={`${kind}-assign-staff`}
+                name="staffId"
                 required
                 value={staff}
                 onChange={(e) => setStaff(e.target.value)}
@@ -190,11 +202,13 @@ export function RoleAssignments({ kind }: { kind: "mentor" | "judge" }) {
               </select>
             </label>
 
-            <label className="md:col-span-4 space-y-1 block">
+            <label htmlFor={`${kind}-assign-event`} className="md:col-span-4 space-y-1 block">
               <span className="text-[11px] font-black uppercase text-stark-black block">
                 2. Select Hackathon
               </span>
               <select
+                id={`${kind}-assign-event`}
+                name="hackathonId"
                 required
                 value={event}
                 onChange={(e) => {
@@ -212,11 +226,13 @@ export function RoleAssignments({ kind }: { kind: "mentor" | "judge" }) {
               </select>
             </label>
 
-            <label className="md:col-span-3 space-y-1 block">
+            <label htmlFor={`${kind}-assign-target`} className="md:col-span-3 space-y-1 block">
               <span className="text-[11px] font-black uppercase text-stark-black block">
                 3. {isMentor ? "Select Squad" : "Select Project"}
               </span>
               <select
+                id={`${kind}-assign-target`}
+                name="targetId"
                 required
                 disabled={!event}
                 value={target}
