@@ -4,6 +4,9 @@ import axios from "axios";
 
 export const Route = createFileRoute("/timeline")({
     component: TimelinePage,
+    head: () => ({
+        meta: [{ title: "Schedule & Timeline | CodeSrijan" }],
+    }),
 });
 
 interface Milestone {

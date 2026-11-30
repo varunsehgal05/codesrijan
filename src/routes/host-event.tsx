@@ -7,6 +7,9 @@ import { localDateTimeToIso } from "../lib/registrationWindow";
 
 export const Route = createFileRoute("/host-event")({
     component: HostEventPage,
+    head: () => ({
+        meta: [{ title: "Host a Hackathon | CodeSrijan" }],
+    }),
 });
 
 interface ProblemDraft {

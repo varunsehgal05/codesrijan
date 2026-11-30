@@ -4,6 +4,9 @@ import axios from "axios";
 
 export const Route = createFileRoute("/faq")({
     component: FAQPage,
+    head: () => ({
+        meta: [{ title: "FAQ | CodeSrijan" }],
+    }),
 });
 
 function FAQPage() {

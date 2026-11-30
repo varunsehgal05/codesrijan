@@ -261,9 +261,9 @@ function Page14() {
       {/*Hero Section*/}
       <section className="relative min-h-[819px] flex items-center justify-center pt-section-gap pb-section-gap overflow-hidden bg-surface-container-lowest">
         <div className="absolute inset-0 opacity-10 pointer-events-none" style={{ backgroundImage: "radial-gradient(#000 1px, transparent 1px)", backgroundSize: "20px 20px" }}></div>
-        <div className="max-w-[1200px] mx-auto px-gutter relative z-10 grid md:grid-cols-2 gap-12 items-center">
-          <div className="flex flex-col gap-6">
-            <div className="inline-flex items-center gap-2.5 bg-deep-navy text-pure-white px-4 py-1.5 font-label-bold text-label-bold w-max brutal-border transform -rotate-2">
+        <div className="w-full max-w-[1200px] mx-auto px-4 sm:px-gutter relative z-10 grid md:grid-cols-2 gap-12 items-center">
+          <div className="flex flex-col gap-6 min-w-0">
+            <div className="inline-flex items-center gap-2.5 bg-deep-navy text-pure-white px-4 py-1.5 font-label-bold text-label-bold w-max max-w-full brutal-border transform -rotate-2">
               <img src="/codesrijan-icon.png" alt="CodeSrijan Logo" className="w-5 h-5 object-contain" />
               <span>The Ultimate Developer Hackathon</span>
             </div>
@@ -305,7 +305,7 @@ function Page14() {
               </div>
               <div className="mt-4 pt-4 border-t-2 border-stark-black flex justify-between items-center">
                 <span className="font-label-bold text-label-bold bg-secondary-fixed text-on-secondary-fixed px-3 py-1 rounded-full">
-                  #{ (featuredEvent?.category || featuredEvent?.slug || featuredEvent?.theme || 'General Innovation').replace(/^#/, '') }
+                  {(featuredEvent?.category || featuredEvent?.slug || featuredEvent?.theme || 'General Innovation').replace(/^#/, '')}
                 </span>
                 <span className="font-label-bold text-label-bold text-stark-black">{featuredEvent?.venue || 'Online & Offline'}</span>
               </div>

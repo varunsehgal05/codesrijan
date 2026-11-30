@@ -8,6 +8,9 @@ import { feeBasisLabel, formatHackathonFee, resolveHackathonPricing } from "../l
 
 export const Route = createFileRoute("/hackathons/")({
     component: HackathonsHubPage,
+    head: () => ({
+        meta: [{ title: "Hackathons Hub | CodeSrijan" }],
+    }),
 });
 
 function HackathonsHubPage() {
@@ -192,6 +195,13 @@ function HackathonsHubPage() {
                                                 >
                                                     🔒 ENROLLMENT LOCKED
                                                 </button>
+                                            ) : !isJoined && registrationState !== 'open' ? (
+                                                <Link
+                                                    to="/problems"
+                                                    className="px-4 py-2 font-label-bold text-xs uppercase brutal-border transition-colors bg-stark-black text-pure-white hover:bg-electric-blue"
+                                                >
+                                                    VIEW EVENT →
+                                                </Link>
                                             ) : (
                                                 <Link 
                                                     to="/hackathons/$id/register" 
@@ -202,7 +212,7 @@ function HackathonsHubPage() {
                                                             : 'bg-stark-black text-pure-white hover:bg-electric-blue'
                                                     }`}
                                                 >
-                                                    {isJoined ? 'MANAGE ENROLLMENT →' : registrationState === 'open' ? 'ENTER ARENA' : 'VIEW EVENT →'}
+                                                    {isJoined ? 'MANAGE ENROLLMENT →' : 'ENTER ARENA'}
                                                 </Link>
                                         )}
                                     </div>
